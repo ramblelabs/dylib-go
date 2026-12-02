@@ -92,14 +92,16 @@ gotpcrel_eval:
     ldr x2, [x2]
     finish
 .Lgotpc:
-    .word datum@GOTPCREL+4
+    .reloc ., R_AARCH64_GOTPCREL32, datum+4
+    .word 0
 plt32_eval:
     adr x2, .Lplt-4
     ldrsw x3, [x2, #4]
     add x2, x2, x3
     br x2
 .Lplt:
-    .word via_table@plt-.+4
+    .reloc ., R_AARCH64_PLT32, via_table+4
+    .word 0
 .weak missing_got
 weak_got_eval:
     adr x2, .Lweakgot-4
@@ -113,5 +115,6 @@ weak_got_eval:
     add w0, w0, w1
     ret
 .Lweakgot:
-    .word missing_got@GOTPCREL+4
+    .reloc ., R_AARCH64_GOTPCREL32, missing_got+4
+    .word 0
 .section .note.GNU-stack,"",@progbits
