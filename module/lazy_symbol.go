@@ -121,6 +121,14 @@ func (l *LazySymbol) WithSymbol(use func(*dylib.Symbol) error) error {
 	})
 }
 
+// ActiveScopes returns the number of currently active WithSymbol scopes.
+func (l *LazySymbol) ActiveScopes() int {
+	if l == nil {
+		return 0
+	}
+	return l.owner.ActiveScopes()
+}
+
 // Close retires admission and drains initialization, scopes and external leases.
 // An unused owner never discovers catalogs or invokes its builder. Failed graph
 // cleanup remains owned for retry. Nil/zero owners can be closed harmlessly.
@@ -129,4 +137,17 @@ func (l *LazySymbol) Close() error {
 		return nil
 	}
 	return l.owner.Close()
+}
+
+// CloseContext behaves like Close, stopping its wait for initialization,
+// active scopes, external leases, or a concurrent Close attempt if ctx is
+// canceled. Admission remains retired for a later Close or CloseContext retry.
+func (l *LazySymbol) CloseContext(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("module: nil context")
+	}
+	if l == nil {
+		return nil
+	}
+	return l.owner.CloseContext(ctx)
 }

@@ -10,15 +10,9 @@ import (
 	"github.com/ramblelabs/dylib-go/abi"
 )
 
-// MSVC i386 can pass explicitly aligned aggregates through a hidden pointer;
-// MinGW's ordinary C prototype passes inline bytes instead. Observe the producer
-// lowering rather than deriving required alignment from storage alignment.
-func (h *Header) probeRecordABI(ctx context.Context, compiler, path string, flags []string) error {
-	if h.Target.OS == "linux" && h.Target.Arch == "arm64" {
-		return h.probeBitfieldArgumentAlignment(ctx, compiler, path, flags)
-	}
+func (h *Header) prepareWin386RecordABIProbe() (string, []int, []abi.TypeDesc) {
 	if h.Target.OS != "windows" || h.Target.Arch != "386" {
-		return nil
+		return "", nil, nil
 	}
 	var source strings.Builder
 	var indexes []int
@@ -48,22 +42,18 @@ func (h *Header) probeRecordABI(ctx context.Context, compiler, path string, flag
 		fmt.Fprintf(&source, "void dylib_record_%d_argument(%s value) {}\n", i, record.Name)
 		fmt.Fprintf(&source, "%s dylib_record_%d_result(void) { %s value={0}; return value; }\n", record.Name, i, record.Name)
 	}
-	if len(indexes) == 0 {
-		return nil
-	}
-	args := append(append([]string(nil), flags...), "-x", "c", "-std=c17", "-include", path, "-O0", "-S", "-emit-llvm", "-o", "-", "-")
-	data, err := runCompiler(ctx, compiler, args, source.String(), maxASTSize)
-	if err != nil {
-		return err
-	}
+	return source.String(), indexes, registerResults
+}
+
+func (h *Header) applyWin386RecordABIProbe(ir string, indexes []int, registerResults []abi.TypeDesc) error {
 	for _, i := range indexes {
-		indirect, err := indirectRecordArgument(string(data), fmt.Sprintf("dylib_record_%d_argument", i))
+		indirect, err := indirectRecordArgument(ir, fmt.Sprintf("dylib_record_%d_argument", i))
 		if err != nil {
 			return err
 		}
 		h.Records[i].IndirectArgument = indirect
 		if indirect || hasRegisterResult(h.Records[i].Description, registerResults) {
-			parameters, err := recordProbeParameters(string(data), fmt.Sprintf("dylib_record_%d_result", i))
+			parameters, err := recordProbeParameters(ir, fmt.Sprintf("dylib_record_%d_result", i))
 			if err != nil {
 				return err
 			}
@@ -71,6 +61,25 @@ func (h *Header) probeRecordABI(ctx context.Context, compiler, path string, flag
 		}
 	}
 	return nil
+}
+
+// MSVC i386 can pass explicitly aligned aggregates through a hidden pointer;
+// MinGW's ordinary C prototype passes inline bytes instead. Observe the producer
+// lowering rather than deriving required alignment from storage alignment.
+func (h *Header) probeRecordABI(ctx context.Context, compiler, path string, flags []string) error {
+	if h.Target.OS == "linux" && h.Target.Arch == "arm64" {
+		return h.probeBitfieldArgumentAlignment(ctx, compiler, path, flags)
+	}
+	source, indexes, registerResults := h.prepareWin386RecordABIProbe()
+	if len(indexes) == 0 {
+		return nil
+	}
+	args := append(append([]string(nil), flags...), "-x", "c", "-std=c17", "-include", path, "-O0", "-S", "-emit-llvm", "-o", "-", "-")
+	data, err := runCompiler(ctx, compiler, args, source, maxASTSize)
+	if err != nil {
+		return err
+	}
+	return h.applyWin386RecordABIProbe(string(data), indexes, registerResults)
 }
 
 func hasRegisterResult(description abi.TypeDesc, results []abi.TypeDesc) bool {

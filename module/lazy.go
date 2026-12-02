@@ -1,6 +1,7 @@
 package module
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -13,21 +14,39 @@ import (
 // propagates. Initialization is not retried implicitly.
 var ErrInitializationAborted = errors.New("module: lazy graph initialization did not complete")
 
+type lazyInitState uint8
+
+const (
+	lazyUnused lazyInitState = iota
+	lazyBuilding
+	lazyReady
+)
+
 // Lazy owns one graph initialized on first use. Concurrent first users share
 // one builder invocation; successful scopes can nest without holding an
 // admission lock across callbacks or native calls. Do not copy a Lazy, close
 // its graph independently, or retain borrowed graph/session owners beyond a
 // scope. Acquired native symbol/function leases may outlive a scope.
 type Lazy struct {
-	mu      sync.Mutex
-	changed *sync.Cond
-	once    sync.Once
-	build   func() (*Graph, error)
-	graph   *Graph // Also retains a failed initialization's cleanup owner.
-	err     error
-	uses    int
-	retired bool
-	attempt *closeAttempt
+	mu        sync.Mutex
+	changed   *sync.Cond
+	initState lazyInitState
+	build     func() (*Graph, error)
+	graph     *Graph // Also retains a failed initialization's cleanup owner.
+	err       error
+	uses      int
+	retired   bool
+	attempt   *closeAttempt
+}
+
+// ActiveScopes returns the number of currently active WithGraph scopes.
+func (l *Lazy) ActiveScopes() int {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.uses
 }
 
 // NewLazy defers build until the first WithGraph. It performs no native loading
@@ -53,7 +72,7 @@ func NewLazy(build func() (*Graph, error)) (*Lazy, error) {
 	return l, nil
 }
 
-func (l *Lazy) initialize() {
+func (l *Lazy) initialize(build func() (*Graph, error)) {
 	completed := false
 	defer func() {
 		l.mu.Lock()
@@ -61,9 +80,11 @@ func (l *Lazy) initialize() {
 		if !completed {
 			l.err = ErrInitializationAborted
 		}
+		l.initState = lazyReady
+		l.changed.Broadcast()
 		l.mu.Unlock()
 	}()
-	graph, err := l.build()
+	graph, err := build()
 	// Own a returned graph before attempting validation or native cleanup.
 	l.mu.Lock()
 	l.graph = graph
@@ -106,9 +127,18 @@ func (l *Lazy) WithGraph(use func(*Graph) error) error {
 		l.mu.Unlock()
 		return dylib.ErrClosed
 	}
-	l.mu.Unlock()
-	l.once.Do(l.initialize)
-	l.mu.Lock()
+	switch l.initState {
+	case lazyUnused:
+		l.initState = lazyBuilding
+		build := l.build
+		l.mu.Unlock()
+		l.initialize(build)
+		l.mu.Lock()
+	case lazyBuilding:
+		for l.initState == lazyBuilding {
+			l.changed.Wait()
+		}
+	}
 	if l.retired {
 		err := errors.Join(dylib.ErrClosed, l.err)
 		l.mu.Unlock()
@@ -137,27 +167,72 @@ func (l *Lazy) WithGraph(use func(*Graph) error) error {
 // Failed cleanup stays owned for a later Close retry; admission stays retired.
 // Call outside this owner's own builder/scopes/native callbacks.
 func (l *Lazy) Close() error {
+	return l.closeContext(context.Background())
+}
+
+// CloseContext behaves like Close, but stops waiting for an in-flight builder,
+// active scopes, external leases, or a concurrent Close attempt if ctx is
+// canceled. Admission stays retired and any unclosed graph stays owned for a
+// later Close or CloseContext retry.
+func (l *Lazy) CloseContext(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("module: nil context")
+	}
+	return l.closeContext(ctx)
+}
+
+func (l *Lazy) closeContext(ctx context.Context) error {
 	if l == nil || l.changed == nil {
 		return nil
 	}
 	l.mu.Lock()
 	if attempt := l.attempt; attempt != nil {
 		l.mu.Unlock()
-		<-attempt.done
-		return attempt.err
+		select {
+		case <-attempt.done:
+			return attempt.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if l.retired && l.initState == lazyReady && l.uses == 0 && l.graph == nil {
+		l.mu.Unlock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		l.mu.Unlock()
+		return err
 	}
 	attempt := &closeAttempt{done: make(chan struct{})}
 	l.attempt, l.retired = attempt, true
-	l.mu.Unlock()
-	// Either wait for an existing builder or prevent an unused one from starting.
-	l.once.Do(func() {})
-	l.mu.Lock()
-	for l.uses != 0 {
-		l.changed.Wait()
+	if l.initState == lazyUnused {
+		l.initState = lazyReady
+		l.build = nil
+	}
+	if (l.initState == lazyBuilding || l.uses != 0) && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			l.mu.Lock()
+			l.changed.Broadcast()
+			l.mu.Unlock()
+		})
+		for (l.initState == lazyBuilding || l.uses != 0) && ctx.Err() == nil {
+			l.changed.Wait()
+		}
+		stop()
+	} else {
+		for l.initState == lazyBuilding || l.uses != 0 {
+			l.changed.Wait()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		attempt.err, l.attempt = err, nil
+		close(attempt.done)
+		l.mu.Unlock()
+		return err
 	}
 	graph := l.graph
 	l.mu.Unlock()
-	err := graph.Close()
+	err := graph.CloseContext(ctx)
 	l.mu.Lock()
 	if err == nil {
 		l.graph = nil

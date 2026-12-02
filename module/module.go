@@ -1,6 +1,7 @@
 package module
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,10 @@ import (
 
 	dylib "github.com/ramblelabs/dylib-go"
 )
+
+type contextCloser interface {
+	CloseContext(context.Context) error
+}
 
 // Graph owns its sessions and retained provider dependencies. Session exposes
 // borrowed sessions for normal Resolve/Bind/adapters; close the Graph, not its
@@ -135,18 +140,41 @@ func (g *Graph) Session(name string) (*dylib.Session, error) {
 // alive and a later Close retries from the failed consumer without replaying
 // completed sessions. Graph lookup remains retired.
 func (g *Graph) Close() error {
+	return g.closeContext(context.Background())
+}
+
+// CloseContext behaves like Close, but stops waiting for active leases,
+// remaining sessions, or an in-flight Close attempt if ctx is canceled.
+// Already-closed consumers are removed while remaining consumers and providers
+// stay owned for a later Close or CloseContext retry; Graph lookup stays retired.
+func (g *Graph) CloseContext(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("module: nil context")
+	}
+	return g.closeContext(ctx)
+}
+
+func (g *Graph) closeContext(ctx context.Context) error {
 	if g == nil {
 		return nil
 	}
 	g.mu.Lock()
 	if attempt := g.attempt; attempt != nil {
 		g.mu.Unlock()
-		<-attempt.done
-		return attempt.err
+		select {
+		case <-attempt.done:
+			return attempt.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	if g.retired && len(g.order) == 0 {
 		g.mu.Unlock()
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		g.mu.Unlock()
+		return err
 	}
 	attempt := &closeAttempt{done: make(chan struct{})}
 	g.attempt, g.retired = attempt, true
@@ -155,7 +183,15 @@ func (g *Graph) Close() error {
 	g.mu.Unlock()
 	var err error
 	for index := len(order) - 1; index >= 0; index-- {
-		if err = order[index].Close(); err != nil {
+		if err = ctx.Err(); err != nil {
+			break
+		}
+		if closer, ok := order[index].(contextCloser); ok {
+			err = closer.CloseContext(ctx)
+		} else {
+			err = order[index].Close()
+		}
+		if err != nil {
 			break // This consumer still owns leases on its providers.
 		}
 		order[index] = nil

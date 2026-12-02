@@ -43,6 +43,8 @@ func (s *Session) Bind(name string, signature abi.Signature) (*Function, error) 
 		}
 		if owner := s.physicalPlans[physicalKey]; owner != nil {
 			plan, err = owner.Share(signature)
+		} else if s.opts.PlanPool != nil {
+			plan, err = s.opts.PlanPool.Prepare(signature)
 		} else {
 			plan, err = abi.Prepare(signature)
 		}

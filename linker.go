@@ -65,6 +65,10 @@ type Options struct {
 	// KeepLibraries leaves OS library references alive after Close. Use this
 	// for runtimes with background threads or registrations (e.g. Go c-shared).
 	KeepLibraries bool
+	// PlanPool optionally shares prepared libffi physical call resources across
+	// sessions. Each session retains independent logical plan handles and
+	// releases only its own shares on Close; the caller owns the PlanPool lifetime.
+	PlanPool *abi.PlanPool `json:"-"`
 }
 
 // Session owns one linked image and its shared-library handles. Do not copy it.
@@ -461,24 +465,27 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 	objs, archives = prepareCOFFImportInputs(objs, archives)
 	archiveIndex := make(map[string][]*object)
 	for _, o := range archives {
-		var seen map[string]bool
 		for _, v := range o.symbols {
 			if v.global && v.name != "" && (v.section != 0 && v.section != -3 || v.alias != nil) {
-				if seen == nil {
-					seen = make(map[string]bool)
-				}
-				if !seen[v.name] {
-					seen[v.name] = true
-					archiveIndex[v.name] = append(archiveIndex[v.name], o)
+				list := archiveIndex[v.name]
+				if len(list) == 0 || list[len(list)-1] != o {
+					archiveIndex[v.name] = append(list, o)
 				}
 			}
 		}
 	}
+	refsCache := make(map[*object][]symbol)
+	seenWanted := make(map[string]bool)
 	for {
 		objs = expandCOFFImportGroups(objs, used)
-		selected, err := coalesceObjects(objs)
-		if err != nil {
-			return nil, err
+		coalesced := needsCoalesce(objs)
+		selected := objs
+		if coalesced {
+			var err error
+			selected, err = coalesceObjects(objs)
+			if err != nil {
+				return nil, err
+			}
 		}
 		defs, err := definitions(selected)
 		if err != nil {
@@ -490,7 +497,7 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 		}
 		probe := &image{defs: defs, aliases: aliases, external: s.external}
 		var wanted []string
-		seenWanted := make(map[string]bool)
+		clear(seenWanted)
 		addWanted := func(name string) {
 			if name != "" && !seenWanted[name] {
 				seenWanted[name] = true
@@ -506,10 +513,23 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 			}
 		}
 		referenced := append([]string{}, roots...)
-		for _, o := range selected {
-			refs, e := references(o)
-			if e != nil {
-				return nil, e
+		for i, o := range selected {
+			var refs []symbol
+			var ok bool
+			cacheKey := objs[i]
+			canCache := !coalesced || len(cacheKey.groups) == 0 && len(cacheKey.machoAtoms) == 0
+			if canCache {
+				refs, ok = refsCache[cacheKey]
+			}
+			if !ok {
+				var e error
+				refs, e = references(o)
+				if e != nil {
+					return nil, e
+				}
+				if canCache {
+					refsCache[cacheKey] = refs
+				}
 			}
 			for _, r := range refs {
 				if r.section == 0 && r.name != "" {
@@ -588,6 +608,9 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 						}
 					}
 				}
+			}
+			if !coalesced {
+				selected = snapshotObjects(selected)
 			}
 			return selected, nil
 		}
