@@ -40,12 +40,34 @@ func TestInputErrorsBeforeLoading(t *testing.T) {
 		{"call", "-variadic-from=2", "func f(int32)", "1", "input.o"},
 		{"call", "-variadic-from=-2", "func f()", "input.o"},
 		{"call", "-abi=stdcall", "-variadic-from=1", "func f(int32)", "1", "input.o"},
+		{"call", "-library-path=", "add", "1", "2", "input.o"},
+		{"call", "-L", "", "add", "1", "2", "input.o"},
+		{"call", "-L", "bad\x00dir", "add", "1", "2", "input.o"},
+		{"call", "-eager-delay-imports", "-lazy-delay-imports", "add", "1", "2", "input.o"},
 	} {
 		var output bytes.Buffer
 		err := run(args, &output)
 		if err == nil || strings.Contains(err.Error(), "no such file") {
 			t.Fatalf("%v: expected input error before loading, got %v", args, err)
 		}
+	}
+}
+
+func TestLibraryPathAndUnwindFlagsAccepted(t *testing.T) {
+	var paths stringListFlag
+	if err := paths.Set("/first"); err != nil {
+		t.Fatalf("first Set: %v", err)
+	}
+	if err := paths.Set("/second"); err != nil {
+		t.Fatalf("second Set: %v", err)
+	}
+	if !reflect.DeepEqual([]string(paths), []string{"/first", "/second"}) || paths.String() != "/first,/second" {
+		t.Fatalf("unexpected paths: %v (%q)", paths, paths.String())
+	}
+	var output bytes.Buffer
+	err := run([]string{"call", "-register-unwind", "-L", "/tmp", "-library-path", "/var/tmp", "add", "1", "2", "missing_nonexistent_file.o"}, &output)
+	if err == nil || !strings.Contains(err.Error(), "missing_nonexistent_file.o") {
+		t.Fatalf("expected flags to parse and fail at file load, got: %v", err)
 	}
 }
 

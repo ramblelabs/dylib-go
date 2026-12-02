@@ -5,12 +5,24 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/ramblelabs/dylib-go/abi"
 	"io"
 	"os"
+	"strings"
 
 	dylib "github.com/ramblelabs/dylib-go"
+	"github.com/ramblelabs/dylib-go/abi"
 )
+
+type stringListFlag []string
+
+func (s *stringListFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringListFlag) Set(value string) error {
+	if value == "" || strings.IndexByte(value, 0) >= 0 {
+		return fmt.Errorf("invalid library path %q", value)
+	}
+	*s = append(*s, value)
+	return nil
+}
 
 func run(args []string, output io.Writer) error {
 	if len(args) < 2 {
@@ -34,7 +46,11 @@ func run(args []string, output io.Writer) error {
 		process := fs.Bool("process", false, "resolve exported host symbols")
 		keep := fs.Bool("keep-libraries", false, "retain runtime-bearing OS libraries until process exit")
 		emulatedTLS := fs.Bool("emulated-tls", false, "enable image-owned Clang emulated TLS")
-		nativeTLS := fs.Bool("native-tls", false, "enable supported image-owned Unix native TLS models")
+		nativeTLS := fs.Bool("native-tls", false, "enable supported image-owned native TLS models")
+		registerUnwind := fs.Bool("register-unwind", false, "register supported raw-image unwind metadata")
+		var libraryPaths stringListFlag
+		fs.Var(&libraryPaths, "library-path", "add a dependency search directory (repeatable)")
+		fs.Var(&libraryPaths, "L", "shorthand for -library-path (repeatable)")
 		delayImports := fs.Bool("eager-delay-imports", false, "bind recognized raw COFF delay imports at Link")
 		lazyImports := fs.Bool("lazy-delay-imports", false, "resolve recognized raw COFF delay imports on first call")
 		convention := fs.String("abi", "default", "C calling convention: default, cdecl, stdcall, fastcall, thiscall, win64, sysv64")
@@ -78,7 +94,15 @@ func run(args []string, output io.Writer) error {
 		} else if *lazyImports {
 			mode = dylib.DelayImportsLazy
 		}
-		return executeCall(input, dylib.Options{ProcessSymbols: *process, KeepLibraries: *keep, EmulatedTLS: *emulatedTLS, NativeTLS: *nativeTLS, DelayImports: mode}, output)
+		return executeCall(input, dylib.Options{
+			ProcessSymbols: *process,
+			KeepLibraries:  *keep,
+			EmulatedTLS:    *emulatedTLS,
+			NativeTLS:      *nativeTLS,
+			RegisterUnwind: *registerUnwind,
+			LibraryPaths:   []string(libraryPaths),
+			DelayImports:   mode,
+		}, output)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
