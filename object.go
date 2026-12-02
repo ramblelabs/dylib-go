@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/ramblelabs/dylib-go/peinfo"
 )
@@ -62,6 +63,30 @@ func Inspect(path string) (Info, error) {
 		imports, err := peinfo.Inspect(b)
 		if err != nil {
 			return Info{}, fmt.Errorf("%s: %w", path, err)
+		}
+		f.info.PEImports = &imports
+	}
+	return f.info, nil
+}
+
+// InspectBytes reads metadata from an in-memory object, archive, universal
+// container, or PE/ELF/Mach-O shared image without reading from disk. Thin
+// archives are rejected because their external members require a file path.
+func InspectBytes(name string, data []byte) (Info, error) {
+	if name == "" || strings.IndexByte(name, 0) >= 0 {
+		return Info{}, fmt.Errorf("invalid input name")
+	}
+	if len(data) > maxFile {
+		return Info{}, fmt.Errorf("%s: file too large", name)
+	}
+	f, err := parseBytes(name, data)
+	if err != nil {
+		return Info{}, err
+	}
+	if f.info.Format == "PE" {
+		imports, err := peinfo.Inspect(data)
+		if err != nil {
+			return Info{}, fmt.Errorf("%s: %w", name, err)
 		}
 		f.info.PEImports = &imports
 	}
@@ -193,7 +218,10 @@ type relocation struct {
 	targetOffset uint64 // Mach-O atom offset applied before GOT/indirect binding.
 }
 
-func parse(name string, b []byte) (*file, error) {
+func parse(name string, b []byte) (*file, error)      { return parseInput(name, b, true) }
+func parseBytes(name string, b []byte) (*file, error) { return parseInput(name, b, false) }
+
+func parseInput(name string, b []byte, allowThin bool) (*file, error) {
 	if len(b) > maxFile {
 		return nil, fmt.Errorf("%s: file too large", name)
 	}
@@ -203,7 +231,11 @@ func parse(name string, b []byte) (*file, error) {
 	case bytes.HasPrefix(b, []byte("!<arch>\n")):
 		f, err = parseArchive(name, b)
 	case bytes.HasPrefix(b, []byte("!<thin>\n")):
-		f, err = parseThinArchive(name, b)
+		if !allowThin {
+			err = fmt.Errorf("thin archives require a file path; use Load or Inspect")
+		} else {
+			f, err = parseThinArchive(name, b)
+		}
 	case bytes.HasPrefix(b, []byte("\x7fELF")):
 		f, err = parseELF(name, b)
 	case len(b) >= 4 && (binary.LittleEndian.Uint32(b) == 0xfeedfacf || binary.LittleEndian.Uint32(b) == 0xfeedface || binary.BigEndian.Uint32(b) == 0xfeedfacf || binary.BigEndian.Uint32(b) == 0xfeedface):

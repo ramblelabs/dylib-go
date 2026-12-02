@@ -1,6 +1,8 @@
 package dylib
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -207,6 +209,56 @@ func (s *Session) Load(path string) error {
 		return fmt.Errorf("%s: executables cannot be loaded as libraries", path)
 	}
 	s.paths[abs] = true
+	return nil
+}
+
+// LoadBytes stages an in-memory relocatable object, regular archive, or
+// universal Mach-O object/archive container without writing to disk. The input
+// slice is copied, so callers may reuse or mutate data after LoadBytes returns.
+// Shared libraries and thin archives require filesystem paths and are rejected;
+// use Load for those inputs.
+func (s *Session) LoadBytes(name string, data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.mutable(); err != nil {
+		return err
+	}
+	if name == "" || strings.IndexByte(name, 0) >= 0 {
+		return fmt.Errorf("invalid input name")
+	}
+	if len(data) > maxFile {
+		return fmt.Errorf("%s: file too large", name)
+	}
+	b := bytes.Clone(data)
+	f, err := parseBytes(name, b)
+	if err != nil {
+		return err
+	}
+	if f.info.Kind == "universal" {
+		f, err = f.hostSlice(runtime.GOOS, runtime.GOARCH)
+		if err != nil {
+			return err
+		}
+	}
+	if !s.opts.RegisterUnwind {
+		discardUnwind(f.obj)
+		for _, member := range f.members {
+			discardUnwind(member.obj)
+		}
+	}
+	switch f.info.Kind {
+	case "archive":
+		s.files = append(s.files, f)
+	case "object":
+		if err = checkCOFFImportStage(f.obj); err != nil {
+			return err
+		}
+		s.files = append(s.files, f)
+	case "shared":
+		return fmt.Errorf("%s: shared libraries require a file path; use Load", name)
+	default:
+		return fmt.Errorf("%s: executables cannot be loaded as libraries", name)
+	}
 	return nil
 }
 
@@ -670,6 +722,17 @@ func (s *Session) lookup(name string) (uintptr, error) {
 	return s.image.lookup(name)
 }
 
+// ActiveCalls returns the number of in-flight address uses and active
+// symbol/function leases currently retaining this session.
+func (s *Session) ActiveCalls() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
 // Close retires the session, rejects new calls, and waits for active address
 // users and leases before releasing resources. Call it outside this session's
 // adapters, initializers, callbacks, and finalizers. Release leases after
@@ -677,20 +740,66 @@ func (s *Session) lookup(name string) (uintptr, error) {
 // A cleanup error keeps the session retired and retains resources still needed
 // by native cleanup. Call Close again to retry; completed finalizers do not repeat.
 func (s *Session) Close() error {
+	return s.closeContext(context.Background())
+}
+
+// CloseContext behaves like Close, but stops waiting for active calls, leases,
+// or an in-flight Close attempt if ctx is canceled before cleanup begins.
+// If ctx expires while active calls or leases remain, the session stays retired
+// (rejecting new uses) and retains its resources so a later Close or
+// CloseContext can finish cleanup once leases are released. Once native cleanup
+// starts, it runs to completion without interrupting native finalizers.
+func (s *Session) CloseContext(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("dylib: nil context")
+	}
+	return s.closeContext(ctx)
+}
+
+func (s *Session) closeContext(ctx context.Context) error {
 	s.mu.Lock()
 	if attempt := s.closeAttempt; attempt != nil {
 		s.mu.Unlock()
-		<-attempt.done
-		return attempt.err
+		select {
+		case <-attempt.done:
+			return attempt.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	if s.closed && s.failedImage == nil && len(s.libs) == 0 && len(s.symbolDependencies) == 0 {
+	// An initializer may still publish resources after a canceled close.
+	if s.closed && s.calls == 0 && s.image == nil && s.failedImage == nil && len(s.plans) == 0 && len(s.libs) == 0 && len(s.symbolDependencies) == 0 {
 		s.mu.Unlock()
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	attempt := &sessionClose{done: make(chan struct{})}
 	s.closed, s.closeAttempt = true, attempt
-	for s.calls != 0 {
-		s.waitCalls()
+	if s.calls != 0 && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			s.mu.Lock()
+			if s.cond != nil {
+				s.cond.Broadcast()
+			}
+			s.mu.Unlock()
+		})
+		for s.calls != 0 && ctx.Err() == nil {
+			s.waitCalls()
+		}
+		stop()
+	} else {
+		for s.calls != 0 {
+			s.waitCalls()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		attempt.err, s.closeAttempt = err, nil
+		close(attempt.done)
+		s.mu.Unlock()
+		return err
 	}
 	plans, image, libs, dependencies := s.plans, s.image, s.libs, s.symbolDependencies
 	if image == nil {
