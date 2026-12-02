@@ -1,6 +1,7 @@
 package module
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -23,8 +24,23 @@ type Manager struct {
 	operation sync.Mutex // Serialize replacement and cleanup, not native calls.
 	current   *generation
 	retired   bool
+	drained   bool
 	attempt   *closeAttempt
 	pending   []*Graph // Owned generations/candidates whose native cleanup failed.
+}
+
+// ActiveScopes returns the number of currently active WithGraph scopes on the
+// current generation.
+func (m *Manager) ActiveScopes() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.current == nil {
+		return 0
+	}
+	return m.current.uses
 }
 
 func (g *Graph) isOpen() bool {
@@ -152,10 +168,14 @@ func (m *Manager) Replace(build func() (*Graph, error), migrate func(old, next *
 // operation guards the queue. Graphs are independent owners; a failed graph
 // retains its internal dependency order while other generations can complete.
 func (m *Manager) cleanupPending() error {
+	return m.cleanupPendingContext(context.Background())
+}
+
+func (m *Manager) cleanupPendingContext(ctx context.Context) error {
 	pending := m.pending[:0]
 	var err error
 	for _, graph := range m.pending {
-		if e := graph.Close(); e != nil {
+		if e := graph.CloseContext(ctx); e != nil {
 			err = errors.Join(err, e)
 			pending = append(pending, graph)
 		}
@@ -171,14 +191,41 @@ func (m *Manager) cleanupPending() error {
 // Failed current/retired/candidate cleanup stays owned for a later Close retry;
 // admission remains retired. Call outside scopes, builders, migration and callbacks.
 func (m *Manager) Close() error {
+	return m.closeContext(context.Background())
+}
+
+// CloseContext behaves like Close, but stops waiting for active scopes, graph
+// leases, or an in-flight Close attempt if ctx is canceled. On cancellation,
+// admission remains retired and unclosed generations stay owned so a later
+// Close or CloseContext can finish teardown.
+func (m *Manager) CloseContext(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("module: nil context")
+	}
+	return m.closeContext(ctx)
+}
+
+func (m *Manager) closeContext(ctx context.Context) error {
 	if m == nil {
 		return nil
 	}
 	m.mu.Lock()
 	if attempt := m.attempt; attempt != nil {
 		m.mu.Unlock()
-		<-attempt.done
-		return attempt.err
+		select {
+		case <-attempt.done:
+			return attempt.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if m.retired && m.drained {
+		m.mu.Unlock()
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return err
 	}
 	attempt := &closeAttempt{done: make(chan struct{})}
 	m.attempt, m.retired = attempt, true
@@ -186,19 +233,40 @@ func (m *Manager) Close() error {
 	m.operation.Lock()
 	m.mu.Lock()
 	current := m.current
-	if current != nil {
+	if current != nil && current.uses != 0 && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			m.mu.Lock()
+			m.changed.Broadcast()
+			m.mu.Unlock()
+		})
+		for current.uses != 0 && ctx.Err() == nil {
+			m.changed.Wait()
+		}
+		stop()
+	} else if current != nil {
 		for current.uses != 0 {
 			m.changed.Wait()
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		attempt.err, m.attempt = err, nil
+		close(attempt.done)
+		m.mu.Unlock()
+		m.operation.Unlock()
+		return err
 	}
 	m.current = nil
 	m.mu.Unlock()
 	if current != nil {
 		m.pending = append(m.pending, current.graph)
 	}
-	err := m.cleanupPending()
+	err := m.cleanupPendingContext(ctx)
+	drained := len(m.pending) == 0
 	m.operation.Unlock()
 	m.mu.Lock()
+	if drained && m.current == nil {
+		m.drained = true
+	}
 	attempt.err, m.attempt = err, nil
 	close(attempt.done)
 	m.mu.Unlock()
