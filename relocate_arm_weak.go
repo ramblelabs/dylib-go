@@ -4,7 +4,11 @@ package dylib
 // S=0 for absolute ones. This session has no dynamically preemptible PLT.
 func (im *image) elfARM64Weak(o *object, r relocation, b []byte, place uintptr) (uintptr, bool, error) {
 	switch r.typ {
-	case 260, 261, 262, 273, 274, 275, 276, 279, 280, 282, 283, 287, 288, 289, 290, 291, 292, 293, 314:
+	case elfARM64Prel64, elfARM64Prel32, elfARM64Prel16,
+		elfARM64LDPrelLo19, elfARM64ADRPrelLo21, elfARM64ADRPrelPGHi21, elfARM64ADRPrelPGHi21NC,
+		elfARM64TstBr14, elfARM64CondBr19, elfARM64Jump26, elfARM64Call26,
+		elfARM64MOVWPrelG0, elfARM64MOVWPrelG0NC, elfARM64MOVWPrelG1, elfARM64MOVWPrelG1NC, elfARM64MOVWPrelG2, elfARM64MOVWPrelG2NC, elfARM64MOVWPrelG3,
+		elfARM64PLT32:
 	default:
 		return 0, false, nil // GOT slots still hold the absolute target zero.
 	}
@@ -15,7 +19,7 @@ func (im *image) elfARM64Weak(o *object, r relocation, b []byte, place uintptr) 
 	if s := d.sym(); s.section != 0 || !s.weak {
 		return 0, false, nil // A selected SHN_ABS zero is a definition.
 	}
-	if r.typ == 282 || r.typ == 283 {
+	if r.typ == elfARM64Jump26 || r.typ == elfARM64Call26 {
 		if err := armELFBranchInstruction(b, r.typ, place); err != nil {
 			return 0, false, err
 		}

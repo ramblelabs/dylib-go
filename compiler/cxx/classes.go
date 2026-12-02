@@ -101,8 +101,8 @@ func (ast *memberAST) classCandidates(namespace, id string) ([]string, bool, err
 		}
 		return nil
 	}
-	var walk func([]memberNode, string, string) error
-	walk = func(nodes []memberNode, prefix, access string) error {
+	var walk func([]memberNode, string, string, string) error
+	walk = func(nodes []memberNode, prefix, access, contextID string) error {
 		for _, n := range nodes {
 			if n.Kind == "AccessSpecDecl" {
 				if n.Access != "public" && n.Access != "protected" && n.Access != "private" {
@@ -115,7 +115,7 @@ func (ast *memberAST) classCandidates(namespace, id string) ([]string, bool, err
 				continue
 			}
 			if n.Kind == "LinkageSpecDecl" {
-				if err := walk(n.Inner, prefix, access); err != nil {
+				if err := walk(n.Inner, prefix, access, contextID); err != nil {
 					return err
 				}
 				continue
@@ -126,10 +126,16 @@ func (ast *memberAST) classCandidates(namespace, id string) ([]string, bool, err
 			name := qualifiedDeclarationName(prefix, n.Name)
 			switch n.Kind {
 			case "NamespaceDecl":
-				if err := walk(n.Inner, name, "public"); err != nil {
+				if err := walk(n.Inner, name, "public", n.ID); err != nil {
 					return err
 				}
 			case "CXXRecordDecl":
+				// An elaborated type in a field declaration can introduce a
+				// namespace tag even though Clang lists it under the record.
+				// Out-of-line definitions have a declaration in their own scope.
+				if n.ParentDeclContextID != "" && n.ParentDeclContextID != contextID {
+					continue
+				}
 				if n.TagUsed != "class" && n.TagUsed != "struct" && n.TagUsed != "union" {
 					return fmt.Errorf("cxx: invalid discovered record kind")
 				}
@@ -140,7 +146,7 @@ func (ast *memberAST) classCandidates(namespace, id string) ([]string, bool, err
 				if n.TagUsed == "class" {
 					memberAccess = "private"
 				}
-				if err := walk(n.Inner, name, memberAccess); err != nil {
+				if err := walk(n.Inner, name, memberAccess, n.ID); err != nil {
 					return err
 				}
 			case "TypeAliasDecl", "TypedefDecl":
@@ -154,7 +160,7 @@ func (ast *memberAST) classCandidates(namespace, id string) ([]string, bool, err
 	found := false
 	for _, n := range ast.catalogRoots(namespace, id) {
 		found = true
-		if err := walk(n.Inner, namespace, "public"); err != nil {
+		if err := walk(n.Inner, namespace, "public", n.ID); err != nil {
 			return nil, false, err
 		}
 	}

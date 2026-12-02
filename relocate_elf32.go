@@ -24,14 +24,14 @@ func (im *image) relocELF386(o *object, r relocation, b []byte, s, p uintptr) er
 	got := im.gotBase()
 	var value uint32
 	switch r.typ {
-	case 1: // R_386_32
+	case elf386Abs32:
 		if uint64(s) > math.MaxUint32 {
 			return fmt.Errorf("32-bit ELF address overflow")
 		}
 		value = uint32(s) + add
-	case 2, 4: // R_386_PC32 / PLT32
+	case elf386PC32, elf386PLT32:
 		value = uint32(s) + add - uint32(p)
-	case 3, 43: // R_386_GOT32 / GOT32X; no instruction relaxation.
+	case elf386GOT32, elf386GOT32X: // No instruction relaxation.
 		slot, err := im.gotSlot(s)
 		if err != nil {
 			return err
@@ -40,9 +40,9 @@ func (im *image) relocELF386(o *object, r relocation, b []byte, s, p uintptr) er
 		if elf386AbsoluteGOT(o, r) {
 			value += uint32(got)
 		}
-	case 9: // R_386_GOTOFF
+	case elf386GOTOFF:
 		value = uint32(s) + add - uint32(got)
-	case 10: // R_386_GOTPC
+	case elf386GOTPC:
 		value = uint32(got) + add - uint32(p)
 	default:
 		return fmt.Errorf("unsupported i386 ELF relocation %d", r.typ)

@@ -29,7 +29,7 @@ func armELFBranchInstruction(b []byte, typ uint32, place uintptr) error {
 		return err
 	}
 	want := uint32(0x14000000) // JUMP26 requires B; CALL26 requires BL.
-	if typ == 283 {
+	if typ == elfARM64Call26 {
 		want = 0x94000000
 	}
 	if le.Uint32(b)&0xfc000000 != want {
@@ -46,7 +46,7 @@ func armELFPageOffInstruction(b []byte, typ uint32, place uintptr) (uint, error)
 	}
 	ins := le.Uint32(b)
 	var want uint
-	if typ == 277 { // ADD_ABS_LO12_NC
+	if typ == elfARM64AddAbsLo12NC {
 		if !armAddImmediate(ins) {
 			return 0, fmt.Errorf("ADD_ABS_LO12_NC requires ADD/ADDS")
 		}
@@ -55,14 +55,14 @@ func armELFPageOffInstruction(b []byte, typ uint32, place uintptr) (uint, error)
 			return 0, fmt.Errorf("ELF low12 load/store requires unsigned-offset addressing")
 		}
 		switch typ {
-		case 278: // LDST8_ABS_LO12_NC
-		case 284: // LDST16_ABS_LO12_NC
+		case elfARM64LDST8AbsLo12NC:
+		case elfARM64LDST16AbsLo12NC:
 			want = 1
-		case 285: // LDST32_ABS_LO12_NC
+		case elfARM64LDST32AbsLo12NC:
 			want = 2
-		case 286, 312: // LDST64_ABS_LO12_NC / LD64_GOT_LO12_NC
+		case elfARM64LDST64AbsLo12NC, elfARM64LD64GOTLo12NC:
 			want = 3
-		case 299: // LDST128_ABS_LO12_NC
+		case elfARM64LDST128AbsLo12NC:
 			want = 4
 		default:
 			return 0, fmt.Errorf("unsupported ELF low12 relocation %d", typ)

@@ -72,6 +72,30 @@ func TestNativeDiscoverHeaderAcrossTargets(t *testing.T) {
 	}
 }
 
+func TestNativeDiscoverClassDeclarationContext(t *testing.T) {
+	header := filepath.Join(t.TempDir(), "tags.hpp")
+	write(t, header, []byte(`
+namespace tags {
+struct Outer {
+  struct Forward *field;
+  struct Inner;
+};
+struct Outer::Inner {};
+struct Forward {};
+}
+`))
+	opts := cxx.DiscoveryOptions{Compiler: cppTool(t)}
+	want := []string{"tags::Outer", "tags::Outer::Inner", "tags::Forward"}
+	headerCatalog, err := cxx.DiscoverHeader(context.Background(), header, opts)
+	if err != nil || !reflect.DeepEqual(headerCatalog.Classes, want) {
+		t.Fatal(headerCatalog, err)
+	}
+	names, err := cxx.DiscoverClasses(context.Background(), header, "tags", opts)
+	if err != nil || !reflect.DeepEqual(names, want) {
+		t.Fatal(names, err)
+	}
+}
+
 func TestHeaderFacadeAcrossTargets(t *testing.T) {
 	header, err := filepath.Abs("testdata/header.hpp")
 	if err != nil {

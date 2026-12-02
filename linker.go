@@ -1,6 +1,8 @@
 package dylib
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -210,6 +212,56 @@ func (s *Session) Load(path string) error {
 	return nil
 }
 
+// LoadBytes stages an in-memory relocatable object, regular archive, or
+// universal Mach-O object/archive container without writing to disk. The input
+// slice is copied, so callers may reuse or mutate data after LoadBytes returns.
+// Shared libraries and thin archives require filesystem paths and are rejected;
+// use Load for those inputs.
+func (s *Session) LoadBytes(name string, data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.mutable(); err != nil {
+		return err
+	}
+	if name == "" || strings.IndexByte(name, 0) >= 0 {
+		return fmt.Errorf("invalid input name")
+	}
+	if len(data) > maxFile {
+		return fmt.Errorf("%s: file too large", name)
+	}
+	b := bytes.Clone(data)
+	f, err := parseBytes(name, b)
+	if err != nil {
+		return err
+	}
+	if f.info.Kind == "universal" {
+		f, err = f.hostSlice(runtime.GOOS, runtime.GOARCH)
+		if err != nil {
+			return err
+		}
+	}
+	if !s.opts.RegisterUnwind {
+		discardUnwind(f.obj)
+		for _, member := range f.members {
+			discardUnwind(member.obj)
+		}
+	}
+	switch f.info.Kind {
+	case "archive":
+		s.files = append(s.files, f)
+	case "object":
+		if err = checkCOFFImportStage(f.obj); err != nil {
+			return err
+		}
+		s.files = append(s.files, f)
+	case "shared":
+		return fmt.Errorf("%s: shared libraries require a file path; use Load", name)
+	default:
+		return fmt.Errorf("%s: executables cannot be loaded as libraries", name)
+	}
+	return nil
+}
+
 // Define registers an unmangled C name (or exact C++ mangled name). address
 // must be a native C-ABI function or native data, not a Go function value.
 // Its owner/lifetime is caller-managed. Use DefineSymbol for another Session's
@@ -407,6 +459,21 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 	}
 	used := map[*object]bool{}
 	objs, archives = prepareCOFFImportInputs(objs, archives)
+	archiveIndex := make(map[string][]*object)
+	for _, o := range archives {
+		var seen map[string]bool
+		for _, v := range o.symbols {
+			if v.global && v.name != "" && (v.section != 0 && v.section != -3 || v.alias != nil) {
+				if seen == nil {
+					seen = make(map[string]bool)
+				}
+				if !seen[v.name] {
+					seen[v.name] = true
+					archiveIndex[v.name] = append(archiveIndex[v.name], o)
+				}
+			}
+		}
+	}
 	for {
 		objs = expandCOFFImportGroups(objs, used)
 		selected, err := coalesceObjects(objs)
@@ -423,12 +490,19 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 		}
 		probe := &image{defs: defs, aliases: aliases, external: s.external}
 		var wanted []string
+		seenWanted := make(map[string]bool)
+		addWanted := func(name string) {
+			if name != "" && !seenWanted[name] {
+				seenWanted[name] = true
+				wanted = append(wanted, name)
+			}
+		}
 		for _, name := range roots {
 			if hostELFOwnedGOT(name) {
 				continue
 			}
 			if _, weak := aliases[name]; !weak {
-				wanted = append(wanted, name)
+				addWanted(name)
 			}
 		}
 		referenced := append([]string{}, roots...)
@@ -443,18 +517,21 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 				}
 				if r.section == 0 && !r.weak && r.name != "" {
 					if _, weak := aliases[r.name]; !weak {
-						wanted = append(wanted, r.name)
+						addWanted(r.name)
 					}
 				}
 			}
 		}
-		wanted = append(wanted, probe.weakLibraryNames(referenced)...)
+		for _, name := range probe.weakLibraryNames(referenced) {
+			addWanted(name)
+		}
 		changed := false
 		// First exhaust ordinary dependencies and SEARCH_LIBRARY names. Only
 		// then consider fallback dependencies, preserving COFF search policy.
 		for phase := 0; phase < 2 && !changed; phase++ {
 			if phase == 1 {
 				wanted = nil
+				clear(seenWanted)
 				for _, name := range referenced {
 					alias, ok := aliases[name]
 					if !ok {
@@ -465,7 +542,7 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 						return nil, err
 					}
 					if v := d.sym(); v.section == 0 && !v.weak && probe.externalSymbol(d.o, v.name) == 0 {
-						wanted = append(wanted, v.name)
+						addWanted(v.name)
 					}
 				}
 			}
@@ -485,18 +562,8 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 				if s.defined[n] != 0 {
 					continue
 				}
-				for _, o := range archives {
+				for _, o := range archiveIndex[n] {
 					if used[o] {
-						continue
-					}
-					found := false
-					for _, v := range o.symbols {
-						if v.global && v.name == n && (v.section != 0 && v.section != -3 || v.alias != nil) {
-							found = true
-							break
-						}
-					}
-					if !found {
 						continue
 					}
 					if e := checkTarget(o); e != nil {
@@ -655,6 +722,17 @@ func (s *Session) lookup(name string) (uintptr, error) {
 	return s.image.lookup(name)
 }
 
+// ActiveCalls returns the number of in-flight address uses and active
+// symbol/function leases currently retaining this session.
+func (s *Session) ActiveCalls() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
 // Close retires the session, rejects new calls, and waits for active address
 // users and leases before releasing resources. Call it outside this session's
 // adapters, initializers, callbacks, and finalizers. Release leases after
@@ -662,20 +740,66 @@ func (s *Session) lookup(name string) (uintptr, error) {
 // A cleanup error keeps the session retired and retains resources still needed
 // by native cleanup. Call Close again to retry; completed finalizers do not repeat.
 func (s *Session) Close() error {
+	return s.closeContext(context.Background())
+}
+
+// CloseContext behaves like Close, but stops waiting for active calls, leases,
+// or an in-flight Close attempt if ctx is canceled before cleanup begins.
+// If ctx expires while active calls or leases remain, the session stays retired
+// (rejecting new uses) and retains its resources so a later Close or
+// CloseContext can finish cleanup once leases are released. Once native cleanup
+// starts, it runs to completion without interrupting native finalizers.
+func (s *Session) CloseContext(ctx context.Context) error {
+	if ctx == nil {
+		return fmt.Errorf("dylib: nil context")
+	}
+	return s.closeContext(ctx)
+}
+
+func (s *Session) closeContext(ctx context.Context) error {
 	s.mu.Lock()
 	if attempt := s.closeAttempt; attempt != nil {
 		s.mu.Unlock()
-		<-attempt.done
-		return attempt.err
+		select {
+		case <-attempt.done:
+			return attempt.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	if s.closed && s.failedImage == nil && len(s.libs) == 0 && len(s.symbolDependencies) == 0 {
+	// An initializer may still publish resources after a canceled close.
+	if s.closed && s.calls == 0 && s.image == nil && s.failedImage == nil && len(s.plans) == 0 && len(s.libs) == 0 && len(s.symbolDependencies) == 0 {
 		s.mu.Unlock()
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
 	attempt := &sessionClose{done: make(chan struct{})}
 	s.closed, s.closeAttempt = true, attempt
-	for s.calls != 0 {
-		s.waitCalls()
+	if s.calls != 0 && ctx.Done() != nil {
+		stop := context.AfterFunc(ctx, func() {
+			s.mu.Lock()
+			if s.cond != nil {
+				s.cond.Broadcast()
+			}
+			s.mu.Unlock()
+		})
+		for s.calls != 0 && ctx.Err() == nil {
+			s.waitCalls()
+		}
+		stop()
+	} else {
+		for s.calls != 0 {
+			s.waitCalls()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		attempt.err, s.closeAttempt = err, nil
+		close(attempt.done)
+		s.mu.Unlock()
+		return err
 	}
 	plans, image, libs, dependencies := s.plans, s.image, s.libs, s.symbolDependencies
 	if image == nil {
@@ -782,8 +906,14 @@ type image struct {
 	unwindProxyUsed                        uint64
 	machoHeader                            bool
 	compactStart, compactSize, compactUsed uint64
+	segments                               []sectionSegment
 	startup                                []startupGroup
 	initialized                            bool
+}
+
+type sectionSegment struct {
+	start, end  uint64
+	exec, write bool
 }
 
 type commonAllocation struct{ offset, size uint64 }
@@ -844,15 +974,60 @@ func newImage(objs []*object, defs map[string]definition, external func(string) 
 			if s == nil || s.startup {
 				continue
 			}
-			if s.align > im.page {
+			if s.exec && s.write {
+				return nil, fmt.Errorf("%s: writable executable section is forbidden", s.name)
+			}
+			if s.align > im.page || s.align != 0 && s.align&(s.align-1) != 0 {
 				return nil, fmt.Errorf("%s: alignment exceeds host page size", s.name)
 			}
-			s.offset = size
-			size += alignUp(s.size+s.tail, im.page)
-			if size > maxImage {
-				return nil, fmt.Errorf("image exceeds 64 MiB")
+		}
+	}
+	// Group sections by W^X permission class (RO, RX, RW) onto separate pages
+	// while packing same-permission sections sequentially by their alignment.
+	// This preserves strict W^X separation without wasting a full host page per
+	// small section (for example -ffunction-sections or C++ COMDAT units).
+	minAlign := uint64(16)
+	if im.page < minAlign {
+		minAlign = im.page
+	}
+	var prevEnd uint64
+	hasPrev := false
+	for _, bucket := range [3]struct{ exec, write bool }{{false, false}, {true, false}, {false, true}} {
+		segStart := size
+		for _, o := range objs {
+			for _, s := range o.sections {
+				if s == nil || s.startup || s.exec != bucket.exec || s.write != bucket.write {
+					continue
+				}
+				if hasPrev && size == prevEnd {
+					// Keep the previous section's one-past-the-end address
+					// distinct from the next section's start address.
+					size++
+				}
+				align := s.align
+				if align < minAlign {
+					align = minAlign
+				}
+				size = alignUp(size, align)
+				s.offset = size
+				if s.size > maxImage || s.tail > maxImage || size > maxImage || s.size+s.tail > maxImage-size {
+					return nil, fmt.Errorf("image exceeds 64 MiB")
+				}
+				size += s.size + s.tail
+				if s.size > 0 {
+					prevEnd = s.offset + s.size
+					hasPrev = true
+				}
 			}
 		}
+		segEnd := alignUp(size, im.page)
+		if segEnd > maxImage {
+			return nil, fmt.Errorf("image exceeds 64 MiB")
+		}
+		if segEnd > segStart {
+			im.segments = append(im.segments, sectionSegment{start: segStart, end: segEnd, exec: bucket.exec, write: bucket.write})
+		}
+		size = segEnd
 	}
 	if size, err = im.layoutStartup(size); err != nil {
 		return nil, err
@@ -907,17 +1082,22 @@ func newImage(objs []*object, defs map[string]definition, external func(string) 
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	if len(names) != 0 && hasPrev && size == prevEnd {
+		// Keep the preceding section's one-past-the-end address distinct from
+		// the first common symbol while preserving natural alignment.
+		size = alignUp(size+1, minAlign)
+	}
 	for _, n := range names {
 		v := commons[n]
 		if v.align > im.page || v.align != 0 && v.align&(v.align-1) != 0 || v.size > maxImage {
 			return nil, fmt.Errorf("invalid common symbol %s", n)
 		}
 		size = alignUp(size, v.align)
-		im.common[n] = commonAllocation{offset: size, size: v.size}
-		size += v.size
-		if size > maxImage {
+		if size > maxImage || v.size > maxImage-size {
 			return nil, fmt.Errorf("common data exceeds image limit")
 		}
+		im.common[n] = commonAllocation{offset: size, size: v.size}
+		size += v.size
 	}
 	size = alignUp(size, im.page)
 	if coffTLSNeeded {
@@ -1052,15 +1232,10 @@ func newImage(objs []*object, defs map[string]definition, external func(string) 
 		}
 	}
 	native.ClearCache(b)
-	// Each section owns whole pages; never grant WRITE and EXEC together.
-	for _, o := range objs {
-		for _, s := range o.sections {
-			if s == nil || s.startup || s.size+s.tail == 0 {
-				continue
-			}
-			if e := native.Protect(b[s.offset:s.offset+alignUp(s.size+s.tail, im.page)], s.exec, s.write); e != nil {
-				return nil, e
-			}
+	// Each W^X permission segment owns whole pages; never grant WRITE and EXEC together.
+	for _, seg := range im.segments {
+		if e := native.Protect(b[seg.start:seg.end], seg.exec, seg.write); e != nil {
+			return nil, e
 		}
 	}
 	for _, group := range im.startup {

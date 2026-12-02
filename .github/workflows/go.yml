@@ -66,6 +66,8 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
+          # Refresh the package database for the Clang driver fix on ReFS.
+          update: true
           install: mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-llvm mingw-w64-clang-x86_64-binutils mingw-w64-clang-x86_64-libffi mingw-w64-clang-x86_64-pkgconf ${{ matrix.arch == '386' && 'mingw-w64-i686-gcc mingw-w64-i686-libffi mingw-w64-i686-pkgconf' || '' }}
       - if: runner.os == 'Windows'
         shell: pwsh

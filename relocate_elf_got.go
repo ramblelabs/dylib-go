@@ -29,5 +29,5 @@ func (im *image) gotBase() uintptr { return im.base + uintptr(im.gotStart) }
 // GOTPC references use the owned table base, without resolving a symbol. ELF
 // parsing still validates the symbol index in each non-null relocation record.
 func elfGOTBaseRelocation(o *object, typ uint32) bool {
-	return o.info.Format == "ELF" && (o.info.Arch == "amd64" && (typ == 26 || typ == 29) || o.info.Arch == "386" && typ == 10)
+	return o.info.Format == "ELF" && (o.info.Arch == "amd64" && (typ == elfX64GOTPC32 || typ == elfX64GOTPC64) || o.info.Arch == "386" && typ == elf386GOTPC)
 }

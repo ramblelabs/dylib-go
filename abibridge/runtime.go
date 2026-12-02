@@ -2,10 +2,16 @@ package abibridge
 
 import (
 	"fmt"
+	"io"
 	"sync"
 
 	dylib "github.com/ramblelabs/dylib-go"
 )
+
+type closeAttempt struct {
+	done chan struct{}
+	err  error
+}
 
 // Runtime owns an optional native facade built by compiler/abibridge.Build.
 // Close waits for active operations and releases its prepared interfaces.
@@ -15,9 +21,9 @@ type Runtime struct {
 	cond         *sync.Cond
 	closed       bool
 	users        int
-	done         chan struct{}
-	closeErr     error
+	attempt      *closeAttempt
 	session      *dylib.Session
+	closer       io.Closer
 	prepare      uintptr
 	invoke       uintptr
 	invokeValues uintptr
@@ -34,7 +40,8 @@ func Open(library string) (*Runtime, error) {
 	if !nativeAvailable() {
 		return nil, ErrUnsupported
 	}
-	r := &Runtime{session: dylib.New(dylib.Options{}), done: make(chan struct{}), interfaces: make(map[*Call]bool)}
+	session := dylib.New(dylib.Options{})
+	r := &Runtime{session: session, closer: session, interfaces: make(map[*Call]bool)}
 	r.cond = sync.NewCond(&r.mu)
 	if err := r.session.Load(library); err != nil {
 		r.session.Close()
@@ -97,7 +104,7 @@ func (r *Runtime) begin() error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed || r.session == nil {
+	if r.closed || (r.session == nil && r.closer == nil) {
 		return ErrClosed
 	}
 	r.users++
@@ -107,7 +114,9 @@ func (r *Runtime) begin() error {
 func (r *Runtime) end() {
 	r.mu.Lock()
 	r.users--
-	r.cond.Broadcast()
+	if r.users == 0 && r.cond != nil {
+		r.cond.Broadcast()
+	}
 	r.mu.Unlock()
 }
 
@@ -221,23 +230,35 @@ func (c *Call) close() {
 }
 
 // Close retires operations before releasing interfaces and their native code.
+// Concurrent callers share one cleanup attempt. If closing the underlying
+// session fails, the runtime stays retired and retains its session so a later
+// Close can retry without replaying already-released native handles.
 // Function images remain owned by their original dylib sessions.
 func (r *Runtime) Close() error {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
-	if r.session == nil {
+	if attempt := r.attempt; attempt != nil {
+		r.mu.Unlock()
+		<-attempt.done
+		return attempt.err
+	}
+	closer := r.closer
+	if closer == nil && r.session != nil {
+		closer = r.session
+	}
+	if closer == nil {
+		r.closed = true
 		r.mu.Unlock()
 		return nil
 	}
-	if r.closed {
-		r.mu.Unlock()
-		<-r.done
-		return r.closeErr
-	}
-	r.closed = true
+	attempt := &closeAttempt{done: make(chan struct{})}
+	r.attempt, r.closed = attempt, true
 	for r.users != 0 {
+		if r.cond == nil {
+			r.cond = sync.NewCond(&r.mu)
+		}
 		r.cond.Wait()
 	}
 	calls, values, types := r.interfaces, r.values, r.valueTypes
@@ -255,10 +276,13 @@ func (r *Runtime) Close() error {
 		nativeRelease(r.valueOps.releaseType, valueType.plan)
 		valueType.provider.Close()
 	}
-	err := r.session.Close()
+	err := closer.Close()
 	r.mu.Lock()
-	r.closeErr = err
-	close(r.done)
+	if err == nil {
+		r.session, r.closer = nil, nil
+	}
+	attempt.err, r.attempt = err, nil
+	close(attempt.done)
 	r.mu.Unlock()
 	return err
 }

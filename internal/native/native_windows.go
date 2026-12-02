@@ -27,6 +27,9 @@ func Alloc(n int) ([]byte, error) {
 	return unsafe.Slice((*byte)(p), n), nil
 }
 func Free(b []byte) error {
+	if len(b) == 0 {
+		return nil
+	}
 	r, _, e := virtualFree.Call(uintptr(unsafe.Pointer(&b[0])), 0, 0x8000)
 	if r == 0 {
 		return e
@@ -34,6 +37,12 @@ func Free(b []byte) error {
 	return nil
 }
 func Protect(b []byte, exec, write bool) error {
+	if exec && write {
+		return fmt.Errorf("writable executable memory is forbidden")
+	}
+	if len(b) == 0 {
+		return nil
+	}
 	p := uintptr(0x02)
 	if write {
 		p = 0x04

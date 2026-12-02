@@ -175,9 +175,10 @@ unregistration and validation retry. Pure Go jobs relocate genuine MSVC/MinGW
 assembler metadata, check shared/empty/FAR chains, and reject malformed tails,
 frame mismatches and cycles, including a 2048-level chain.
 
-The Windows AMD64 suites also execute overlapping LLVM `.seh_startchained`
-output, from objects and archives. Seven native contexts validate partial
-prologs, nested saves, resumed parents and restored registers/stack/return PC;
+The Windows AMD64 suites also execute overlapping version 1 unwind records
+from objects and archives. The assembler fixture encodes the overlapping layout
+originally produced by LLVM's `.seh_startchained`. Seven native contexts validate
+partial prologs, nested saves, resumed parents and restored registers/stack/return PC;
 `VirtualQuery` checks proxy page permissions. Pure Go tests check the normalized
 intervals, frame metadata, siblings, shared ends, unchanged input bytes and limits.
 
