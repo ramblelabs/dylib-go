@@ -1,12 +1,16 @@
 package dylib
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+)
 
 // Frame PCs describe the input's storage, including a retained body whose
 // public alias was independently overridden. Personality pointers still bind
 // through their public names. Parsed inputs are untouched by this link step.
 func (o *object) canonicalizeMachOAliasFrames() error {
 	var scratch *image
+	var privateRelocations bool
 	for index, s := range o.sections {
 		if s == nil || s.name != "__eh_frame" && s.name != "__compact_unwind" {
 			continue
@@ -83,6 +87,10 @@ func (o *object) canonicalizeMachOAliasFrames() error {
 					r.addend += operand.sign * int64(alias.offset)
 				}
 				*operand.index = alias.target
+			}
+			if !privateRelocations {
+				o.relocs = slices.Clone(o.relocs)
+				privateRelocations = true
 			}
 			o.relocs[i] = r
 		}
