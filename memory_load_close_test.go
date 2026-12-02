@@ -40,7 +40,7 @@ func TestInspectBytesAndLoadBytesValidation(t *testing.T) {
 	if err := os.WriteFile(src, []byte("#include <stdint.h>\nint32_t add(int32_t a, int32_t b) { return a + b; }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	elfObj := compile(t, src, filepath.Join(dir, "add_elf.o"), "--target=x86_64-unknown-linux-gnu")
+	elfObj := compile(t, src, filepath.Join(dir, "add_elf.o"), "--target=x86_64-unknown-linux-gnu", "-ffreestanding")
 	elfBytes, err := os.ReadFile(elfObj)
 	if err != nil {
 		t.Fatal(err)
