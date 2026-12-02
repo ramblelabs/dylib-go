@@ -407,6 +407,21 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 	}
 	used := map[*object]bool{}
 	objs, archives = prepareCOFFImportInputs(objs, archives)
+	archiveIndex := make(map[string][]*object)
+	for _, o := range archives {
+		var seen map[string]bool
+		for _, v := range o.symbols {
+			if v.global && v.name != "" && (v.section != 0 && v.section != -3 || v.alias != nil) {
+				if seen == nil {
+					seen = make(map[string]bool)
+				}
+				if !seen[v.name] {
+					seen[v.name] = true
+					archiveIndex[v.name] = append(archiveIndex[v.name], o)
+				}
+			}
+		}
+	}
 	for {
 		objs = expandCOFFImportGroups(objs, used)
 		selected, err := coalesceObjects(objs)
@@ -423,12 +438,19 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 		}
 		probe := &image{defs: defs, aliases: aliases, external: s.external}
 		var wanted []string
+		seenWanted := make(map[string]bool)
+		addWanted := func(name string) {
+			if name != "" && !seenWanted[name] {
+				seenWanted[name] = true
+				wanted = append(wanted, name)
+			}
+		}
 		for _, name := range roots {
 			if hostELFOwnedGOT(name) {
 				continue
 			}
 			if _, weak := aliases[name]; !weak {
-				wanted = append(wanted, name)
+				addWanted(name)
 			}
 		}
 		referenced := append([]string{}, roots...)
@@ -443,18 +465,21 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 				}
 				if r.section == 0 && !r.weak && r.name != "" {
 					if _, weak := aliases[r.name]; !weak {
-						wanted = append(wanted, r.name)
+						addWanted(r.name)
 					}
 				}
 			}
 		}
-		wanted = append(wanted, probe.weakLibraryNames(referenced)...)
+		for _, name := range probe.weakLibraryNames(referenced) {
+			addWanted(name)
+		}
 		changed := false
 		// First exhaust ordinary dependencies and SEARCH_LIBRARY names. Only
 		// then consider fallback dependencies, preserving COFF search policy.
 		for phase := 0; phase < 2 && !changed; phase++ {
 			if phase == 1 {
 				wanted = nil
+				clear(seenWanted)
 				for _, name := range referenced {
 					alias, ok := aliases[name]
 					if !ok {
@@ -465,7 +490,7 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 						return nil, err
 					}
 					if v := d.sym(); v.section == 0 && !v.weak && probe.externalSymbol(d.o, v.name) == 0 {
-						wanted = append(wanted, v.name)
+						addWanted(v.name)
 					}
 				}
 			}
@@ -485,18 +510,8 @@ func (s *Session) selectObjects(roots []string) ([]*object, error) {
 				if s.defined[n] != 0 {
 					continue
 				}
-				for _, o := range archives {
+				for _, o := range archiveIndex[n] {
 					if used[o] {
-						continue
-					}
-					found := false
-					for _, v := range o.symbols {
-						if v.global && v.name == n && (v.section != 0 && v.section != -3 || v.alias != nil) {
-							found = true
-							break
-						}
-					}
-					if !found {
 						continue
 					}
 					if e := checkTarget(o); e != nil {
@@ -782,8 +797,14 @@ type image struct {
 	unwindProxyUsed                        uint64
 	machoHeader                            bool
 	compactStart, compactSize, compactUsed uint64
+	segments                               []sectionSegment
 	startup                                []startupGroup
 	initialized                            bool
+}
+
+type sectionSegment struct {
+	start, end  uint64
+	exec, write bool
 }
 
 type commonAllocation struct{ offset, size uint64 }
@@ -844,15 +865,60 @@ func newImage(objs []*object, defs map[string]definition, external func(string) 
 			if s == nil || s.startup {
 				continue
 			}
-			if s.align > im.page {
+			if s.exec && s.write {
+				return nil, fmt.Errorf("%s: writable executable section is forbidden", s.name)
+			}
+			if s.align > im.page || s.align != 0 && s.align&(s.align-1) != 0 {
 				return nil, fmt.Errorf("%s: alignment exceeds host page size", s.name)
 			}
-			s.offset = size
-			size += alignUp(s.size+s.tail, im.page)
-			if size > maxImage {
-				return nil, fmt.Errorf("image exceeds 64 MiB")
+		}
+	}
+	// Group sections by W^X permission class (RO, RX, RW) onto separate pages
+	// while packing same-permission sections sequentially by their alignment.
+	// This preserves strict W^X separation without wasting a full host page per
+	// small section (for example -ffunction-sections or C++ COMDAT units).
+	minAlign := uint64(16)
+	if im.page < minAlign {
+		minAlign = im.page
+	}
+	var prevEnd uint64
+	hasPrev := false
+	for _, bucket := range [3]struct{ exec, write bool }{{false, false}, {true, false}, {false, true}} {
+		segStart := size
+		for _, o := range objs {
+			for _, s := range o.sections {
+				if s == nil || s.startup || s.exec != bucket.exec || s.write != bucket.write {
+					continue
+				}
+				if hasPrev && size == prevEnd {
+					// Keep the previous section's one-past-the-end address
+					// distinct from the next section's start address.
+					size++
+				}
+				align := s.align
+				if align < minAlign {
+					align = minAlign
+				}
+				size = alignUp(size, align)
+				s.offset = size
+				if s.size > maxImage || s.tail > maxImage || size > maxImage || s.size+s.tail > maxImage-size {
+					return nil, fmt.Errorf("image exceeds 64 MiB")
+				}
+				size += s.size + s.tail
+				if s.size > 0 {
+					prevEnd = s.offset + s.size
+					hasPrev = true
+				}
 			}
 		}
+		segEnd := alignUp(size, im.page)
+		if segEnd > maxImage {
+			return nil, fmt.Errorf("image exceeds 64 MiB")
+		}
+		if segEnd > segStart {
+			im.segments = append(im.segments, sectionSegment{start: segStart, end: segEnd, exec: bucket.exec, write: bucket.write})
+		}
+		size = segEnd
 	}
 	if size, err = im.layoutStartup(size); err != nil {
 		return nil, err
@@ -907,17 +973,22 @@ func newImage(objs []*object, defs map[string]definition, external func(string) 
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	if len(names) != 0 && hasPrev && size == prevEnd {
+		// Keep the preceding section's one-past-the-end address distinct from
+		// the first common symbol while preserving natural alignment.
+		size = alignUp(size+1, minAlign)
+	}
 	for _, n := range names {
 		v := commons[n]
 		if v.align > im.page || v.align != 0 && v.align&(v.align-1) != 0 || v.size > maxImage {
 			return nil, fmt.Errorf("invalid common symbol %s", n)
 		}
 		size = alignUp(size, v.align)
-		im.common[n] = commonAllocation{offset: size, size: v.size}
-		size += v.size
-		if size > maxImage {
+		if size > maxImage || v.size > maxImage-size {
 			return nil, fmt.Errorf("common data exceeds image limit")
 		}
+		im.common[n] = commonAllocation{offset: size, size: v.size}
+		size += v.size
 	}
 	size = alignUp(size, im.page)
 	if coffTLSNeeded {
@@ -1052,15 +1123,10 @@ func newImage(objs []*object, defs map[string]definition, external func(string) 
 		}
 	}
 	native.ClearCache(b)
-	// Each section owns whole pages; never grant WRITE and EXEC together.
-	for _, o := range objs {
-		for _, s := range o.sections {
-			if s == nil || s.startup || s.size+s.tail == 0 {
-				continue
-			}
-			if e := native.Protect(b[s.offset:s.offset+alignUp(s.size+s.tail, im.page)], s.exec, s.write); e != nil {
-				return nil, e
-			}
+	// Each W^X permission segment owns whole pages; never grant WRITE and EXEC together.
+	for _, seg := range im.segments {
+		if e := native.Protect(b[seg.start:seg.end], seg.exec, seg.write); e != nil {
+			return nil, e
 		}
 	}
 	for _, group := range im.startup {
