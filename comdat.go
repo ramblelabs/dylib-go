@@ -5,15 +5,16 @@ import (
 	"fmt"
 )
 
-// coalesceObjects snapshots a link attempt and removes duplicate COMDAT groups
-// before dependency discovery. References in discarded groups must not pull in
-// archives or fail resolution. Parsed inputs remain intact for link retries.
-func coalesceObjects(inputs []*object) ([]*object, error) {
-	type groupRef struct {
-		object *object
-		index  int
+func needsCoalesce(inputs []*object) bool {
+	for _, o := range inputs {
+		if len(o.groups) != 0 || len(o.machoAtoms) != 0 {
+			return true
+		}
 	}
-	winners := make(map[string]groupRef)
+	return false
+}
+
+func snapshotObjects(inputs []*object) []*object {
 	objects := make([]*object, len(inputs))
 	for i, input := range inputs {
 		o := *input
@@ -26,6 +27,21 @@ func coalesceObjects(inputs []*object) ([]*object, error) {
 			}
 		}
 		objects[i] = &o
+	}
+	return objects
+}
+
+// coalesceObjects snapshots a link attempt and removes duplicate COMDAT groups
+// before dependency discovery. References in discarded groups must not pull in
+// archives or fail resolution. Parsed inputs remain intact for link retries.
+func coalesceObjects(inputs []*object) ([]*object, error) {
+	type groupRef struct {
+		object *object
+		index  int
+	}
+	winners := make(map[string]groupRef)
+	objects := snapshotObjects(inputs)
+	for _, o := range objects {
 		for j, g := range o.groups {
 			if g.selection == 5 || g.local {
 				continue
@@ -33,7 +49,7 @@ func coalesceObjects(inputs []*object) ([]*object, error) {
 			key := o.info.Format + "\x00" + g.key
 			old, exists := winners[key]
 			if !exists {
-				winners[key] = groupRef{&o, j}
+				winners[key] = groupRef{o, j}
 				continue
 			}
 			previous := old.object.groups[old.index]
@@ -45,20 +61,20 @@ func coalesceObjects(inputs []*object) ([]*object, error) {
 				return nil, fmt.Errorf("duplicate NODUPLICATES COMDAT %s", g.key)
 			case 2: // Deterministically retain the first definition.
 			case 3:
-				if groupSize(&o, g) != groupSize(old.object, previous) {
+				if groupSize(o, g) != groupSize(old.object, previous) {
 					return nil, fmt.Errorf("COMDAT %s has different sizes", g.key)
 				}
 			case 4:
-				if !sameGroupContents(&o, g, old.object, previous) {
+				if !sameGroupContents(o, g, old.object, previous) {
 					return nil, fmt.Errorf("EXACT_MATCH COMDAT %s has different contents", g.key)
 				}
 			case 6:
-				if groupSize(&o, g) > groupSize(old.object, previous) {
-					winners[key] = groupRef{&o, j}
+				if groupSize(o, g) > groupSize(old.object, previous) {
+					winners[key] = groupRef{o, j}
 				}
 			case 7:
 				if o.timestamp > old.object.timestamp {
-					winners[key] = groupRef{&o, j}
+					winners[key] = groupRef{o, j}
 				}
 			default:
 				return nil, fmt.Errorf("unsupported COMDAT selection %d", g.selection)
@@ -66,6 +82,9 @@ func coalesceObjects(inputs []*object) ([]*object, error) {
 		}
 	}
 	for _, o := range objects {
+		if len(o.groups) == 0 {
+			continue
+		}
 		bySection := make(map[int]int)
 		for i, g := range o.groups {
 			for _, section := range g.sections {
@@ -106,18 +125,24 @@ func coalesceObjects(inputs []*object) ([]*object, error) {
 			}
 			return retained, nil
 		}
-		discarded := make(map[int]bool)
+		var discarded map[int]bool
 		for i, g := range o.groups {
 			retained, err := keep(i)
 			if err != nil {
 				return nil, err
 			}
 			if !retained {
+				if discarded == nil {
+					discarded = make(map[int]bool)
+				}
 				for _, section := range g.sections {
 					discarded[section] = true
 					o.sections[section] = nil
 				}
 			}
+		}
+		if len(discarded) == 0 {
+			continue
 		}
 		if err := o.pruneELFFrames(discarded); err != nil {
 			return nil, err

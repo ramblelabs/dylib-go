@@ -6,7 +6,7 @@ import (
 )
 
 func weakAliases(objects []*object) (map[string]definition, error) {
-	aliases := make(map[string]definition)
+	var aliases map[string]definition
 	for _, o := range objects {
 		for i, v := range o.symbols {
 			if v.alias == nil {
@@ -21,6 +21,9 @@ func weakAliases(objects []*object) (map[string]definition, error) {
 					return nil, fmt.Errorf("conflicting COFF weak fallbacks for %s", v.name)
 				}
 				continue
+			}
+			if aliases == nil {
+				aliases = make(map[string]definition)
 			}
 			aliases[v.name] = definition{o, i}
 		}
