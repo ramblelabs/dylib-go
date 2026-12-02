@@ -66,6 +66,8 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
+          # Refresh the package database for the Clang driver fix on ReFS.
+          update: true
           install: mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-llvm mingw-w64-clang-x86_64-binutils mingw-w64-clang-x86_64-libffi mingw-w64-clang-x86_64-pkgconf ${{ matrix.arch == '386' && 'mingw-w64-i686-gcc mingw-w64-i686-libffi mingw-w64-i686-pkgconf' || '' }}
       - if: runner.os == 'Windows'
         shell: pwsh
@@ -73,8 +75,7 @@ jobs:
           MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
         run: |
           Add-Content $env:GITHUB_PATH (Join-Path $env:MSYS2_ROOT 'clang64/bin')
-          # Select the C driver explicitly for runtime/cgo's C sources.
-          Add-Content $env:GITHUB_ENV 'CC=clang --driver-mode=gcc'
+          Add-Content $env:GITHUB_ENV 'CC=clang'
       - name: Select native Windows i386 toolchain
         if: matrix.target == 'windows-386'
         shell: bash
