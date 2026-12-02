@@ -170,6 +170,7 @@ type memberNode struct {
 	ReferencedDecl                                *memberReference
 	OriginalNamespace, NominatedNamespace         *memberReference
 	ID, Kind, Name, PreviousDecl, TagUsed, Access string
+	ParentDeclContextID                           string `json:"parentDeclContextId"`
 	StorageClass, ExplicitlyDefaulted, Init       string
 	IsImplicit, CompleteDefinition                bool
 	ExplicitlyDeleted, Variadic                   bool
