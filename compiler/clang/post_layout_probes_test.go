@@ -49,12 +49,23 @@ struct BitTypedefRecord combine_bits(struct BitTypedefRecord v, AlignedAlias *p)
 	}
 	for _, triple := range targets {
 		t.Run(triple, func(t *testing.T) {
+			flags := []string{"-ffreestanding"}
 			parsed, err := Parse(context.Background(), header, Options{
 				Compiler:  compiler,
 				Target:    triple,
-				Flags:     []string{"-ffreestanding"},
+				Flags:     flags,
 				Functions: []string{"combine_bits"},
 			})
+			if triple == "x86_64-unknown-linux-gnu" && errors.Is(err, errTypedefABI) {
+				// Older Clang versions fail the SysV typedef ABI probe. The
+				// concurrent pipeline must return that error even if siblings
+				// are canceled. Check the same capability in isolation.
+				probeFlags := append([]string{"--target=" + triple}, flags...)
+				if probeErr := runTypedefABIProbe(context.Background(), compiler, probeFlags); !errors.Is(probeErr, errTypedefABI) {
+					t.Fatalf("isolated typedef ABI probe = %v, merged parse = %v", probeErr, err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("Parse(%s): %v", triple, err)
 			}
