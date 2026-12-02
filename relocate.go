@@ -25,7 +25,7 @@ func unsigned32(b []byte, v int64) error {
 func signExtend(v uint32, bits uint) int64 { return int64(int32(v<<(32-bits)) >> (32 - bits)) }
 
 func elfNoRelocation(o *object, typ uint32) bool {
-	return o.info.Format == "ELF" && (typ == 0 || o.info.Arch == "arm64" && typ == 256)
+	return o.info.Format == "ELF" && (typ == elfX64None || o.info.Arch == "arm64" && typ == elfARM64Null)
 }
 
 func (im *image) relocate(o *object, r relocation) error {
@@ -48,23 +48,23 @@ func (im *image) relocate(o *object, r relocation) error {
 		if elfTLSDescCall(o.info.Arch, r.typ) {
 			w = 2
 		}
-		if o.info.Arch == "amd64" && (r.typ == 1 || r.typ == 17 || r.typ == 24 || r.typ == 25 || r.typ >= 27 && r.typ <= 31 || r.typ == elfSize64) || o.info.Arch == "arm64" && (r.typ == 257 || r.typ == 260 || r.typ == 307) {
+		if o.info.Arch == "amd64" && (r.typ == elfX64Abs64 || r.typ == elfX64DTPOFF64 || r.typ == elfX64PC64 || r.typ == elfX64GOTOFF64 || r.typ >= elfX64GOT64 && r.typ <= elfX64PLTOFF64 || r.typ == elfSize64) || o.info.Arch == "arm64" && (r.typ == elfARM64Abs64 || r.typ == elfARM64Prel64 || r.typ == elfARM64GOTRel64) {
 			w = 8
 		}
-		if o.info.Arch == "arm64" && (r.typ == 259 || r.typ == 262) {
+		if o.info.Arch == "arm64" && (r.typ == elfARM64Abs16 || r.typ == elfARM64Prel16) {
 			w = 2
 		}
 		if width, _ := elfX86Narrow(o, r.typ); width != 0 {
 			w = width
 		}
 	case "COFF":
-		if r.typ == 0 {
+		if r.typ == coffAMD64Absolute {
 			return nil
 		}
-		if o.info.Arch == "amd64" && r.typ == 1 || o.info.Arch == "arm64" && r.typ == 14 {
+		if o.info.Arch == "amd64" && r.typ == coffAMD64Addr64 || o.info.Arch == "arm64" && r.typ == coffARM64Addr64 {
 			w = 8
 		}
-		if o.info.Arch == "amd64" && r.typ == 10 || o.info.Arch == "arm64" && r.typ == 13 || o.info.Arch == "386" && r.typ == 10 {
+		if o.info.Arch == "amd64" && r.typ == coffAMD64Section || o.info.Arch == "arm64" && r.typ == coffARM64Section || o.info.Arch == "386" && r.typ == coff386Section {
 			w = 2
 		}
 	}
@@ -98,12 +98,12 @@ func (im *image) relocate(o *object, r relocation) error {
 		if done, err := im.relocateCOFFTLS(o, r, b); done || err != nil {
 			return err
 		}
-		sectionRelocation := r.typ == 10 || r.typ == 11
+		sectionRelocation := r.typ == coffAMD64Section || r.typ == coffAMD64SecRel
 		if o.info.Arch == "arm64" {
-			sectionRelocation = r.typ == 8 || r.typ == 9 || r.typ == 10 || r.typ == 11 || r.typ == 13
+			sectionRelocation = r.typ == coffARM64SecRel || r.typ == coffARM64SecRelLow12A || r.typ == coffARM64SecRelHigh12A || r.typ == coffARM64SecRelLow12L || r.typ == coffARM64Section
 		}
 		if sectionRelocation {
-			if o.info.Arch == "arm64" && r.typ >= 9 && r.typ <= 11 {
+			if o.info.Arch == "arm64" && r.typ >= coffARM64SecRelLow12A && r.typ <= coffARM64SecRelLow12L {
 				if err := armInstructionPlace(p); err != nil {
 					return err
 				}
@@ -209,7 +209,7 @@ func (im *image) relocCOFFSection(o *object, r relocation, b []byte) error {
 		}
 		value += offset
 	}
-	if o.info.Arch != "arm64" || r.typ == 8 {
+	if o.info.Arch != "arm64" || r.typ == coffARM64SecRel {
 		if value+uint64(le.Uint32(b)) > math.MaxUint32 {
 			return fmt.Errorf("COFF section-relative offset overflow")
 		}
@@ -217,7 +217,7 @@ func (im *image) relocCOFFSection(o *object, r relocation, b []byte) error {
 		return nil
 	}
 	ins := le.Uint32(b)
-	if r.typ == 11 {
+	if r.typ == coffARM64SecRelLow12L {
 		scale, err := armOffsetScale(ins)
 		if err != nil || ins&0x3b000000 != 0x39000000 {
 			return fmt.Errorf("SECREL_LOW12L requires an unsigned-offset load/store")
@@ -229,7 +229,7 @@ func (im *image) relocCOFFSection(o *object, r relocation, b []byte) error {
 		return fmt.Errorf("SECREL ADD relocation requires ADD/ADDS")
 	}
 	shift := uint(0)
-	if r.typ == 10 {
+	if r.typ == coffARM64SecRelHigh12A {
 		shift = 12
 	}
 	if (ins>>22)&1 != uint32(shift/12) {
@@ -259,36 +259,36 @@ func (im *image) relocELF(o *object, r relocation, b []byte, s, p uintptr) error
 	v := int64(s) + r.addend
 	if o.info.Arch == "amd64" {
 		switch r.typ {
-		case 3, 27, 28, 30: // GOT32, GOT64, GOTPCREL64, obsolete GOTPLT64.
+		case elfX64GOT32, elfX64GOT64, elfX64GOTPCREL64, elfX64GOTPLT64:
 			g, e := im.gotSlot(s)
 			if e != nil {
 				return e
 			}
 			d := int64(g) - int64(im.gotBase()) + r.addend
-			if r.typ == 3 {
+			if r.typ == elfX64GOT32 {
 				return signed32(b, d)
 			}
-			if r.typ == 28 {
+			if r.typ == elfX64GOTPCREL64 {
 				d = int64(g) - int64(p) + r.addend
 			}
 			le.PutUint64(b, uint64(d))
 			return nil
-		case 25, 31: // GOTOFF64 / PLTOFF64; all providers bind eagerly.
+		case elfX64GOTOFF64, elfX64PLTOFF64: // All providers bind eagerly.
 			le.PutUint64(b, uint64(v)-uint64(im.gotBase()))
 			return nil
-		case 26, 29: // GOTPC32 / GOTPC64; the symbol is not an operand.
+		case elfX64GOTPC32, elfX64GOTPC64: // The symbol is not an operand.
 			d := int64(im.gotBase()) - int64(p) + r.addend
-			if r.typ == 26 {
+			if r.typ == elfX64GOTPC32 {
 				return signed32(b, d)
 			}
 			le.PutUint64(b, uint64(d))
 			return nil
-		case 1:
+		case elfX64Abs64:
 			le.PutUint64(b, uint64(v))
 			return nil
-		case 2:
+		case elfX64PC32:
 			return signed32(b, v-int64(p))
-		case 4:
+		case elfX64PLT32:
 			d := v - int64(p)
 			if d < math.MinInt32 || d > math.MaxInt32 {
 				stub, e := im.stub(s, "amd64")
@@ -298,69 +298,71 @@ func (im *image) relocELF(o *object, r relocation, b []byte, s, p uintptr) error
 				d = int64(stub) + r.addend - int64(p)
 			}
 			return signed32(b, d)
-		case 9, 41, 42:
+		case elfX64GOTPCREL, elfX64GOTPCRELX, elfX64RexGOTPCRELX:
 			g, e := im.gotSlot(s)
 			if e != nil {
 				return e
 			}
 			return signed32(b, int64(g)+r.addend-int64(p))
-		case 10:
+		case elfX64Abs32:
 			return unsigned32(b, v)
-		case 11:
+		case elfX64Abs32S:
 			return signed32(b, v)
-		case 24:
+		case elfX64PC64:
 			le.PutUint64(b, uint64(v-int64(p)))
 			return nil
 		}
 	} else if o.info.Arch == "arm64" {
 		switch r.typ {
-		case 257:
+		case elfARM64Abs64:
 			le.PutUint64(b, uint64(v))
 			return nil
-		case 258, 259:
+		case elfARM64Abs32, elfARM64Abs16:
 			return armDataRelocation(b, v, false)
-		case 260:
+		case elfARM64Prel64:
 			le.PutUint64(b, uint64(v-int64(p)))
 			return nil
-		case 261:
+		case elfARM64Prel32:
 			return signed32(b, v-int64(p))
-		case 262:
+		case elfARM64Prel16:
 			return armDataRelocation(b, v-int64(p), true)
-		case 263, 264, 265, 266, 267, 268, 269, 270, 271, 272, 287, 288, 289, 290, 291, 292, 293:
+		case elfARM64MOVWUAbsG0, elfARM64MOVWUAbsG0NC, elfARM64MOVWUAbsG1, elfARM64MOVWUAbsG1NC, elfARM64MOVWUAbsG2, elfARM64MOVWUAbsG2NC, elfARM64MOVWUAbsG3,
+			elfARM64MOVWSAbsG0, elfARM64MOVWSAbsG1, elfARM64MOVWSAbsG2,
+			elfARM64MOVWPrelG0, elfARM64MOVWPrelG0NC, elfARM64MOVWPrelG1, elfARM64MOVWPrelG1NC, elfARM64MOVWPrelG2, elfARM64MOVWPrelG2NC, elfARM64MOVWPrelG3:
 			return armELFMOVW(b, r.typ, uint64(v), p)
-		case 273: // LD_PREL_LO19
+		case elfARM64LDPrelLo19:
 			return armLiteralLoad(b, uintptr(v), p)
-		case 274: // ADR_PREL_LO21
+		case elfARM64ADRPrelLo21:
 			return armADR(b, uintptr(v), p)
-		case 275, 276:
-			return armPageRelocation(b, uintptr(v), p, r.typ == 275)
-		case 277, 278, 284, 285, 286, 299:
+		case elfARM64ADRPrelPGHi21, elfARM64ADRPrelPGHi21NC:
+			return armPageRelocation(b, uintptr(v), p, r.typ == elfARM64ADRPrelPGHi21)
+		case elfARM64AddAbsLo12NC, elfARM64LDST8AbsLo12NC, elfARM64LDST16AbsLo12NC, elfARM64LDST32AbsLo12NC, elfARM64LDST64AbsLo12NC, elfARM64LDST128AbsLo12NC:
 			scale, err := armELFPageOffInstruction(b, r.typ, p)
 			if err != nil {
 				return err
 			}
 			return armPageOff(b, uintptr(v), scale)
-		case 279: // TSTBR14
+		case elfARM64TstBr14:
 			return armConditionalBranch(b, uintptr(v), p, 14)
-		case 280: // CONDBR19
+		case elfARM64CondBr19:
 			return armConditionalBranch(b, uintptr(v), p, 19)
-		case 282, 283:
+		case elfARM64Jump26, elfARM64Call26:
 			if err := armELFBranchInstruction(b, r.typ, p); err != nil {
 				return err
 			}
 			return im.armBranch(b, uintptr(v), p)
-		case 300, 301, 302, 303, 304, 305, 306:
+		case elfARM64MOVWGOTOffG0, elfARM64MOVWGOTOffG0NC, elfARM64MOVWGOTOffG1, elfARM64MOVWGOTOffG1NC, elfARM64MOVWGOTOffG2, elfARM64MOVWGOTOffG2NC, elfARM64MOVWGOTOffG3:
 			g, e := im.elfARM64GOT(r, s)
 			if e != nil {
 				return e
 			}
 			return armELFMOVW(b, r.typ, uint64(g)-uint64(im.gotBase()), p)
-		case 307:
+		case elfARM64GOTRel64:
 			le.PutUint64(b, uint64(v)-uint64(im.gotBase()))
 			return nil
-		case 308:
+		case elfARM64GOTRel32:
 			return signed32(b, v-int64(im.gotBase()))
-		case 309: // GOT_LD_PREL19 must load a full native pointer.
+		case elfARM64GOTLDPrel19: // Must load a full native pointer.
 			if le.Uint32(b)&0xff000000 != 0x58000000 {
 				return fmt.Errorf("GOT_LD_PREL19 requires a 64-bit LDR literal")
 			}
@@ -369,7 +371,7 @@ func (im *image) relocELF(o *object, r relocation, b []byte, s, p uintptr) error
 				return e
 			}
 			return armLiteralLoad(b, g, p)
-		case 311:
+		case elfARM64ADRGOTPage:
 			if err := armPageInstruction(b, p); err != nil {
 				return err
 			}
@@ -378,7 +380,7 @@ func (im *image) relocELF(o *object, r relocation, b []byte, s, p uintptr) error
 				return e
 			}
 			return armPage(b, g, p)
-		case 312:
+		case elfARM64LD64GOTLo12NC:
 			scale, err := armELFPageOffInstruction(b, r.typ, p)
 			if err != nil {
 				return err
@@ -388,17 +390,17 @@ func (im *image) relocELF(o *object, r relocation, b []byte, s, p uintptr) error
 				return e
 			}
 			return armPageOff(b, g, scale)
-		case 310, 313:
+		case elfARM64LD64GOTOffLo15, elfARM64LD64GOTPageLo15:
 			g, e := im.elfARM64GOT(r, s)
 			if e != nil {
 				return e
 			}
 			base := im.gotBase()
-			if r.typ == 313 {
+			if r.typ == elfARM64LD64GOTPageLo15 {
 				base &^= 0xfff
 			}
 			return armGOTOffset15(b, g, base, p)
-		case 314: // PLT32 data: the addend is a field bias, not a thunk target.
+		case elfARM64PLT32: // PLT32 data: the addend is a field bias, not a thunk target.
 			d := v - int64(p)
 			if d < math.MinInt32 || d > math.MaxInt32 {
 				stub, e := im.stub(s, "arm64")
@@ -408,7 +410,7 @@ func (im *image) relocELF(o *object, r relocation, b []byte, s, p uintptr) error
 				d = int64(stub) + r.addend - int64(p)
 			}
 			return signed32(b, d)
-		case 315: // GOTPCREL32: A biases the field, while the slot holds S.
+		case elfARM64GOTPCREL32: // A biases the field, while the slot holds S.
 			g, e := im.gotSlot(s)
 			if e != nil {
 				return e
@@ -420,7 +422,7 @@ func (im *image) relocELF(o *object, r relocation, b []byte, s, p uintptr) error
 }
 
 func (im *image) relocMachO(o *object, r relocation, b []byte, s, p uintptr) error {
-	if r.typ == 0 {
+	if r.typ == machoX64Unsigned { // Equals machoARM64Unsigned (0).
 		if r.pcrel {
 			return fmt.Errorf("PC-relative unsigned relocation")
 		}
@@ -452,8 +454,8 @@ func (im *image) relocMachO(o *object, r relocation, b []byte, s, p uintptr) err
 			add += int64(o.sections[r.section].original+r.offset+4) - int64(o.sections[r.symbol].original)
 		}
 		switch r.typ {
-		case 1:
-		case 2:
+		case machoX64Signed:
+		case machoX64Branch:
 			d := int64(s) + add - int64(p) - bias
 			if d < math.MinInt32 || d > math.MaxInt32 {
 				var e error
@@ -463,13 +465,13 @@ func (im *image) relocMachO(o *object, r relocation, b []byte, s, p uintptr) err
 				}
 				add = 0 // The island already targets the selected interior address.
 			}
-		case 3, 4:
+		case machoX64GOTLoad, machoX64GOT:
 			var e error
 			s, e = im.gotSlot(s)
 			if e != nil {
 				return e
 			}
-		case 6, 7, 8:
+		case machoX64Signed1, machoX64Signed2, machoX64Signed4:
 			// SIGNED_1/2/4 encode the trailing immediate-byte correction
 			// in the stored addend already. Subtracting it again is wrong.
 		default:
@@ -479,7 +481,7 @@ func (im *image) relocMachO(o *object, r relocation, b []byte, s, p uintptr) err
 	}
 	if o.info.Arch == "arm64" {
 		// POINTER_TO_GOT is byte-aligned PC-relative data, including in CIEs.
-		if r.typ >= 2 && r.typ <= 6 {
+		if r.typ >= machoARM64Branch26 && r.typ <= machoARM64GOTLoadPageOff {
 			if err := armInstructionPlace(p); err != nil {
 				return err
 			}
@@ -489,16 +491,16 @@ func (im *image) relocMachO(o *object, r relocation, b []byte, s, p uintptr) err
 		}
 		ins := le.Uint32(b)
 		switch r.typ {
-		case 2:
+		case machoARM64Branch26:
 			if !r.pcrel {
 				return fmt.Errorf("BRANCH26 requires PC-relative flag")
 			}
 			return im.armBranch(b, uintptr(int64(s)+r.addend+signExtend(ins&0x3ffffff, 26)*4), p)
-		case 3, 5:
+		case machoARM64Page21, machoARM64GOTLoadPage21:
 			if !r.pcrel {
 				return fmt.Errorf("PAGE21 requires PC-relative flag")
 			}
-			if r.typ == 5 {
+			if r.typ == machoARM64GOTLoadPage21 {
 				var e error
 				s, e = im.gotSlot(s)
 				if e != nil {
@@ -507,11 +509,11 @@ func (im *image) relocMachO(o *object, r relocation, b []byte, s, p uintptr) err
 			}
 			add := signExtend(((ins>>29)&3)|((ins>>5)&0x7ffff)<<2, 21) << 12
 			return armPage(b, uintptr(int64(s)+r.addend+add), p)
-		case 4, 6:
+		case machoARM64PageOff12, machoARM64GOTLoadPageOff:
 			if r.pcrel {
 				return fmt.Errorf("PAGEOFF12 must not be PC-relative")
 			}
-			if r.typ == 6 {
+			if r.typ == machoARM64GOTLoadPageOff {
 				var e error
 				s, e = im.gotSlot(s)
 				if e != nil {
@@ -524,7 +526,7 @@ func (im *image) relocMachO(o *object, r relocation, b []byte, s, p uintptr) err
 			}
 			add := int64((ins>>10)&0xfff) << shift
 			return armPageOff(b, uintptr(int64(s)+r.addend+add), shift)
-		case 7:
+		case machoARM64PointerToGOT:
 			if !r.pcrel {
 				return fmt.Errorf("POINTER_TO_GOT requires PC-relative flag")
 			}
@@ -546,15 +548,15 @@ func (im *image) relocCOFF(o *object, r relocation, b []byte, s, p uintptr) erro
 	}
 	if o.info.Arch == "386" {
 		switch r.typ {
-		case 6: // DIR32
+		case coff386Dir32:
 			if uint64(s) > math.MaxUint32 {
 				return fmt.Errorf("32-bit COFF address overflow")
 			}
 			le.PutUint32(b, uint32(s)+le.Uint32(b))
 			return nil
-		case 7: // DIR32NB
+		case coff386Dir32NB:
 			return unsigned32(b, int64(s)-int64(im.base)+int64(le.Uint32(b)))
-		case 20: // REL32 wraps within the 32-bit address space.
+		case coff386Rel32: // Wraps within the 32-bit address space.
 			le.PutUint32(b, uint32(s)-uint32(p)-4+le.Uint32(b))
 			return nil
 		}
@@ -564,16 +566,16 @@ func (im *image) relocCOFF(o *object, r relocation, b []byte, s, p uintptr) erro
 		return fmt.Errorf("only AMD64 COFF relocation implemented")
 	}
 	switch r.typ {
-	case 1:
+	case coffAMD64Addr64:
 		le.PutUint64(b, uint64(s)+le.Uint64(b))
 		return nil
-	case 2:
+	case coffAMD64Addr32:
 		return unsigned32(b, int64(s)+int64(le.Uint32(b)))
-	case 3:
+	case coffAMD64Addr32NB:
 		return unsigned32(b, int64(s)-int64(im.base)+int64(le.Uint32(b)))
-	case 4, 5, 6, 7, 8, 9:
+	case coffAMD64Rel32, coffAMD64Rel32_1, coffAMD64Rel32_2, coffAMD64Rel32_3, coffAMD64Rel32_4, coffAMD64Rel32_5:
 		add := int64(int32(le.Uint32(b)))
-		d := int64(s) + add - int64(p) - 4 - int64(r.typ-4)
+		d := int64(s) + add - int64(p) - 4 - int64(r.typ-coffAMD64Rel32)
 		if d < math.MinInt32 || d > math.MaxInt32 {
 			sec := o.sections[r.section]
 			off := sec.offset + r.offset
@@ -587,7 +589,7 @@ func (im *image) relocCOFF(o *object, r relocation, b []byte, s, p uintptr) erro
 			// The CPU branches from the displacement's end. Fold any COFF
 			// trailing-byte bias and embedded addend into the absolute target,
 			// never into the offset of the stub's instruction bytes.
-			offset := add - int64(r.typ-4)
+			offset := add - int64(r.typ-coffAMD64Rel32)
 			target := s + uintptr(offset)
 			if offset > 0 && target < s || offset < 0 && target > s {
 				return fmt.Errorf("COFF branch target address overflow")

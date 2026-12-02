@@ -25,17 +25,17 @@ func armELFMOVW(b []byte, typ uint32, value uint64, place uintptr) error {
 	var group uint
 	unsigned, checked := false, true
 	switch {
-	case typ >= 263 && typ <= 269: // MOVW_UABS_G0..G3, with _NC lower groups.
-		group, unsigned = uint((typ-263)/2), true
+	case typ >= elfARM64MOVWUAbsG0 && typ <= elfARM64MOVWUAbsG3: // MOVW_UABS_G0..G3, with _NC lower groups.
+		group, unsigned = uint((typ-elfARM64MOVWUAbsG0)/2), true
 		checked = typ&1 != 0
-	case typ >= 270 && typ <= 272: // MOVW_SABS_G0..G2.
-		group = uint(typ - 270)
-	case typ >= 287 && typ <= 293: // MOVW_PREL_G0..G3.
-		group = uint((typ - 287) / 2)
+	case typ >= elfARM64MOVWSAbsG0 && typ <= elfARM64MOVWSAbsG2: // MOVW_SABS_G0..G2.
+		group = uint(typ - elfARM64MOVWSAbsG0)
+	case typ >= elfARM64MOVWPrelG0 && typ <= elfARM64MOVWPrelG3: // MOVW_PREL_G0..G3.
+		group = uint((typ - elfARM64MOVWPrelG0) / 2)
 		checked = typ&1 != 0
 		value -= uint64(place)
-	case typ >= 300 && typ <= 306: // MOVW_GOTOFF_G0..G3; value is slot-GOT.
-		group = uint((typ - 300) / 2)
+	case typ >= elfARM64MOVWGOTOffG0 && typ <= elfARM64MOVWGOTOffG3: // MOVW_GOTOFF_G0..G3; value is slot-GOT.
+		group = uint((typ - elfARM64MOVWGOTOffG0) / 2)
 		checked = typ&1 == 0
 	default:
 		return fmt.Errorf("unsupported AArch64 MOVW relocation %d", typ)

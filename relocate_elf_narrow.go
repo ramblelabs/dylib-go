@@ -8,17 +8,17 @@ func elfX86Narrow(o *object, typ uint32) (width int, relative bool) {
 	}
 	if o.info.Arch == "amd64" {
 		switch typ {
-		case 12, 13: // R_X86_64_16 / PC16
-			return 2, typ == 13
-		case 14, 15: // R_X86_64_8 / PC8
-			return 1, typ == 15
+		case elfX64Abs16, elfX64PC16:
+			return 2, typ == elfX64PC16
+		case elfX64Abs8, elfX64PC8:
+			return 1, typ == elfX64PC8
 		}
 	} else if o.info.Arch == "386" {
 		switch typ {
-		case 20, 21: // R_386_16 / PC16
-			return 2, typ == 21
-		case 22, 23: // R_386_8 / PC8
-			return 1, typ == 23
+		case elf386Abs16, elf386PC16:
+			return 2, typ == elf386PC16
+		case elf386Abs8, elf386PC8:
+			return 1, typ == elf386PC8
 		}
 	}
 	return 0, false
