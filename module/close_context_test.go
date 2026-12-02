@@ -3,6 +3,7 @@ package module
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -145,6 +146,84 @@ func TestManagerCloseContextAndActiveScopes(t *testing.T) {
 	}
 	if err := m.CloseContext(context.Background()); err != nil {
 		t.Fatalf("idempotent CloseContext: %v", err)
+	}
+}
+
+func TestManagerCloseContextWhileReplacing(t *testing.T) {
+	var currentClosed, candidateClosed atomic.Int32
+	current := retryGraph(closeFunc(func() error { currentClosed.Add(1); return nil }))
+	candidate := retryGraph(closeFunc(func() error { candidateClosed.Add(1); return nil }))
+	m, err := NewManager(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	buildStarted, releaseBuild := make(chan struct{}), make(chan struct{})
+	defer func() {
+		select {
+		case <-releaseBuild:
+		default:
+			close(releaseBuild)
+		}
+	}()
+	type replaceResult struct {
+		published bool
+		err       error
+	}
+	replaced := make(chan replaceResult, 1)
+	go func() {
+		published, err := m.Replace(func() (*Graph, error) {
+			close(buildStarted)
+			<-releaseBuild
+			return candidate, nil
+		}, nil)
+		replaced <- replaceResult{published, err}
+	}()
+	<-buildStarted
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- m.CloseContext(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m.mu.Lock()
+		retired := m.retired
+		m.mu.Unlock()
+		if retired {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("manager did not retire while replacement was blocked")
+		}
+		runtime.Gosched()
+	}
+	cancel()
+	select {
+	case err := <-closed:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("CloseContext = %v, want Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("CloseContext still blocked after cancellation")
+	}
+	if err := m.WithGraph(func(*Graph) error { return nil }); !errors.Is(err, dylib.ErrClosed) {
+		t.Fatalf("WithGraph after retirement = %v, want ErrClosed", err)
+	}
+	if currentClosed.Load() != 0 || candidateClosed.Load() != 0 {
+		t.Fatal("closed a graph before the replacement finished")
+	}
+
+	close(releaseBuild)
+	result := <-replaced
+	if result.published || !errors.Is(result.err, dylib.ErrClosed) {
+		t.Fatalf("Replace = (%v, %v), want (false, ErrClosed)", result.published, result.err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if currentClosed.Load() != 1 || candidateClosed.Load() != 1 {
+		t.Fatalf("close counts current=%d candidate=%d, want one each", currentClosed.Load(), candidateClosed.Load())
 	}
 }
 

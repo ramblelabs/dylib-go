@@ -21,7 +21,7 @@ type generation struct {
 type Manager struct {
 	mu        sync.Mutex
 	changed   *sync.Cond
-	operation sync.Mutex // Serialize replacement and cleanup, not native calls.
+	operation chan struct{} // A token serializes replacement and cleanup.
 	current   *generation
 	retired   bool
 	drained   bool
@@ -58,7 +58,7 @@ func NewManager(graph *Graph) (*Manager, error) {
 	if !graph.isOpen() {
 		return nil, fmt.Errorf("module: manager requires an open graph")
 	}
-	m := &Manager{current: &generation{graph: graph}}
+	m := &Manager{operation: make(chan struct{}, 1), current: &generation{graph: graph}}
 	m.changed = sync.NewCond(&m.mu)
 	return m, nil
 }
@@ -114,8 +114,11 @@ func (m *Manager) Replace(build func() (*Graph, error), migrate func(old, next *
 	if build == nil {
 		return false, fmt.Errorf("module: nil graph builder")
 	}
-	m.operation.Lock()
-	defer m.operation.Unlock()
+	if m.operation == nil {
+		return false, dylib.ErrClosed
+	}
+	m.operation <- struct{}{}
+	defer func() { <-m.operation }()
 	m.mu.Lock()
 	if m.retired || m.current == nil {
 		m.mu.Unlock()
@@ -194,9 +197,9 @@ func (m *Manager) Close() error {
 	return m.closeContext(context.Background())
 }
 
-// CloseContext behaves like Close, but stops waiting for active scopes, graph
-// leases, or an in-flight Close attempt if ctx is canceled. On cancellation,
-// admission remains retired and unclosed generations stay owned so a later
+// CloseContext behaves like Close, but stops waiting for replacement, active
+// scopes, graph leases, or an in-flight Close attempt if ctx is canceled.
+// Admission remains retired and unclosed generations stay owned so a later
 // Close or CloseContext can finish teardown.
 func (m *Manager) CloseContext(ctx context.Context) error {
 	if ctx == nil {
@@ -206,7 +209,7 @@ func (m *Manager) CloseContext(ctx context.Context) error {
 }
 
 func (m *Manager) closeContext(ctx context.Context) error {
-	if m == nil {
+	if m == nil || m.operation == nil {
 		return nil
 	}
 	m.mu.Lock()
@@ -230,7 +233,11 @@ func (m *Manager) closeContext(ctx context.Context) error {
 	attempt := &closeAttempt{done: make(chan struct{})}
 	m.attempt, m.retired = attempt, true
 	m.mu.Unlock()
-	m.operation.Lock()
+	select {
+	case m.operation <- struct{}{}:
+	case <-ctx.Done():
+		return m.finishClose(attempt, ctx.Err(), false)
+	}
 	m.mu.Lock()
 	current := m.current
 	if current != nil && current.uses != 0 && ctx.Done() != nil {
@@ -249,11 +256,9 @@ func (m *Manager) closeContext(ctx context.Context) error {
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		attempt.err, m.attempt = err, nil
-		close(attempt.done)
 		m.mu.Unlock()
-		m.operation.Unlock()
-		return err
+		<-m.operation
+		return m.finishClose(attempt, err, false)
 	}
 	m.current = nil
 	m.mu.Unlock()
@@ -262,7 +267,11 @@ func (m *Manager) closeContext(ctx context.Context) error {
 	}
 	err := m.cleanupPendingContext(ctx)
 	drained := len(m.pending) == 0
-	m.operation.Unlock()
+	<-m.operation
+	return m.finishClose(attempt, err, drained)
+}
+
+func (m *Manager) finishClose(attempt *closeAttempt, err error, drained bool) error {
 	m.mu.Lock()
 	if drained && m.current == nil {
 		m.drained = true
