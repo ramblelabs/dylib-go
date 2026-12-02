@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 
 	"github.com/ramblelabs/dylib-go/peinfo"
@@ -82,12 +83,29 @@ func readFileLimit(path string, limit int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() || st.Size() > limit {
+	if !st.Mode().IsRegular() || st.Size() < 0 || st.Size() > limit {
 		return nil, fmt.Errorf("%s: expected regular file of at most %d bytes", path, limit)
 	}
-	b := make([]byte, st.Size())
-	_, err = f.ReadAt(b, 0)
-	return b, err
+	b := make([]byte, st.Size()+1)
+	n, err := io.ReadFull(f, b)
+	if err == nil {
+		if int64(n) > limit {
+			return nil, fmt.Errorf("%s: expected regular file of at most %d bytes", path, limit)
+		}
+		rest, restErr := io.ReadAll(io.LimitReader(f, limit-int64(n)+1))
+		if restErr != nil {
+			return nil, restErr
+		}
+		b = append(b, rest...)
+		if int64(len(b)) > limit {
+			return nil, fmt.Errorf("%s: expected regular file of at most %d bytes", path, limit)
+		}
+		return b, nil
+	}
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		return b[:n], nil
+	}
+	return nil, err
 }
 
 type file struct {

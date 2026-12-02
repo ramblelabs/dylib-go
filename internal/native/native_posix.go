@@ -9,16 +9,24 @@ package native
 #include <stdlib.h>
 #include <stdio.h>
 static uintptr_t dylib_open(const char *name, char *err, size_t n) {
+    (void)dlerror();
     void *p = dlopen(name, RTLD_NOW | RTLD_LOCAL);
-    if (!p) snprintf(err, n, "%s", dlerror());
+    if (!p) {
+        const char *msg = dlerror();
+        snprintf(err, n, "%s", msg ? msg : "unknown dlerror");
+    }
     return (uintptr_t)p;
 }
 static uintptr_t dylib_sym(uintptr_t h, const char *name) {
     return (uintptr_t)dlsym(h ? (void *)h : RTLD_DEFAULT, name);
 }
 static int dylib_close(uintptr_t h, char *err, size_t n) {
+    (void)dlerror();
     int rc = dlclose((void *)h);
-    if (rc) snprintf(err, n, "%s", dlerror());
+    if (rc) {
+        const char *msg = dlerror();
+        snprintf(err, n, "%s", msg ? msg : "unknown dlerror");
+    }
     return rc;
 }
 */
