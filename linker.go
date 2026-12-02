@@ -65,6 +65,10 @@ type Options struct {
 	// KeepLibraries leaves OS library references alive after Close. Use this
 	// for runtimes with background threads or registrations (e.g. Go c-shared).
 	KeepLibraries bool
+	// PlanPool optionally shares prepared libffi physical call resources across
+	// sessions. Each session retains independent logical plan handles and
+	// releases only its own shares on Close; the caller owns the PlanPool lifetime.
+	PlanPool *abi.PlanPool `json:"-"`
 }
 
 // Session owns one linked image and its shared-library handles. Do not copy it.
