@@ -280,16 +280,7 @@ func Parse(ctx context.Context, path string, opts Options) (*Header, error) {
 		if err := header.decodeRecordLayouts(data); err != nil {
 			return nil, err
 		}
-		if err := header.probeBitfields(ctx, compiler, path, flags); err != nil {
-			return nil, err
-		}
-		if err := header.probeTypedefABI(ctx, compiler, flags); err != nil {
-			return nil, err
-		}
-		if err := header.probeRecordABI(ctx, compiler, path, flags); err != nil {
-			return nil, err
-		}
-		if err := header.probeRecordTypedefABI(ctx, compiler, path, flags); err != nil {
+		if err := header.probePostLayout(ctx, compiler, path, flags); err != nil {
 			return nil, err
 		}
 	}

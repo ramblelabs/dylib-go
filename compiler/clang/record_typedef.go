@@ -66,10 +66,9 @@ func validateRecordTypedefs(r Record) error {
 	return nil
 }
 
-// Canonical body adapters are safe only when alias alignment leaves the actual
-// calling ABI unchanged. Check the producer's LLVM lowering, including MSVC
-// i386 conventions, rather than using alias alignment as argument alignment.
-func (h *Header) probeRecordTypedefABI(ctx context.Context, compiler, path string, flags []string) error {
+var llvmRecordNamePattern = regexp.MustCompile(`%struct\.[a-zA-Z0-9_.]+`)
+
+func (h *Header) prepareRecordTypedefABIProbe() (string, [][2]string) {
 	var source strings.Builder
 	source.WriteString(h.recordBodyProbes())
 	var pairs [][2]string
@@ -93,17 +92,18 @@ func (h *Header) probeRecordTypedefABI(ctx context.Context, compiler, path strin
 		}
 	}
 	if len(pairs) == 0 {
+		return "", nil
+	}
+	return source.String(), pairs
+}
+
+func applyRecordTypedefABIProbe(ir string, pairs [][2]string) error {
+	if len(pairs) == 0 {
 		return nil
 	}
-	args := append(append([]string(nil), flags...), "-x", "c", "-std=c17", "-include", path, "-O0", "-S", "-emit-llvm", "-o", "-", "-")
-	data, err := runCompiler(ctx, compiler, args, source.String(), maxASTSize)
-	if err != nil {
-		return err
-	}
 	// Synthetic and original record names differ but do not affect the ABI.
-	recordNames := regexp.MustCompile(`%struct\.[a-zA-Z0-9_.]+`)
 	entry := func(name string) string {
-		for _, line := range strings.Split(string(data), "\n") {
+		for _, line := range strings.Split(ir, "\n") {
 			if !strings.HasPrefix(line, "define ") {
 				continue
 			}
@@ -112,7 +112,7 @@ func (h *Header) probeRecordTypedefABI(ctx context.Context, compiler, path strin
 					// Attribute-group numbers describe function bodies, not the
 					// physical argument/result ABI being qualified here.
 					line, _, _ = strings.Cut(strings.TrimSuffix(line, " {"), " #")
-					return recordNames.ReplaceAllString(strings.Replace(line, marker, "@entry(", 1), "%record")
+					return llvmRecordNamePattern.ReplaceAllString(strings.Replace(line, marker, "@entry(", 1), "%record")
 				}
 			}
 		}
@@ -124,4 +124,20 @@ func (h *Header) probeRecordTypedefABI(ctx context.Context, compiler, path strin
 		}
 	}
 	return nil
+}
+
+// Canonical body adapters are safe only when alias alignment leaves the actual
+// calling ABI unchanged. Check the producer's LLVM lowering, including MSVC
+// i386 conventions, rather than using alias alignment as argument alignment.
+func (h *Header) probeRecordTypedefABI(ctx context.Context, compiler, path string, flags []string) error {
+	source, pairs := h.prepareRecordTypedefABIProbe()
+	if len(pairs) == 0 {
+		return nil
+	}
+	args := append(append([]string(nil), flags...), "-x", "c", "-std=c17", "-include", path, "-O0", "-S", "-emit-llvm", "-o", "-", "-")
+	data, err := runCompiler(ctx, compiler, args, source, maxASTSize)
+	if err != nil {
+		return err
+	}
+	return applyRecordTypedefABIProbe(string(data), pairs)
 }

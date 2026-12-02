@@ -19,6 +19,21 @@ const maxBitfieldProbe = 16 << 20
 // field with all its bits set, then inspect the target object in Go. This works
 // for foreign targets without running compiler-produced code or parsing IR text.
 func (h *Header) probeBitfields(ctx context.Context, compiler, header string, flags []string) error {
+	source, err := h.buildBitfieldProbeSource()
+	if err != nil || source == "" {
+		return err
+	}
+	symbols, err := compileBitfieldProbe(ctx, compiler, header, flags, source, h.Target.OS)
+	if err != nil {
+		return err
+	}
+	if err := h.applyBitfieldSymbols(symbols); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
+func (h *Header) buildBitfieldProbeSource() (string, error) {
 	var source strings.Builder
 	var size uint64
 	for _, r := range h.Records {
@@ -33,21 +48,21 @@ func (h *Header) probeBitfields(ctx context.Context, compiler, header string, fl
 				continue
 			}
 			if r.Layout.Size == 0 || r.Layout.Size > 65536 || size > maxBitfieldProbe-r.Layout.Size {
-				return fmt.Errorf("clang: bitfield probes exceed storage limit")
+				return "", fmt.Errorf("clang: bitfield probes exceed storage limit")
 			}
 			size += r.Layout.Size
 			fmt.Fprintf(&source, "%s", r.alignedPaddingProbe(i, j))
 		}
 		for _, f := range r.Bitfields {
 			if r.Layout.Size == 0 || r.Layout.Size > 65536 || size > maxBitfieldProbe-r.Layout.Size {
-				return fmt.Errorf("clang: bitfield probes exceed storage limit")
+				return "", fmt.Errorf("clang: bitfield probes exceed storage limit")
 			}
 			size += r.Layout.Size
 			field := r.Description.Fields[f.Position]
 			fmt.Fprintf(&source, "const %s dylib_bitfield_%d_%d = {.%s=%s};\n", r.Name, i, f.Position, field.Name, bitfieldValue(field.Type.Type, f.Width))
 			if r.namedTypedefAlignment() != 0 {
 				if size > maxBitfieldProbe-r.Layout.Size {
-					return fmt.Errorf("clang: bitfield probes exceed storage limit")
+					return "", fmt.Errorf("clang: bitfield probes exceed storage limit")
 				}
 				size += r.Layout.Size
 				fmt.Fprintf(&source, "const %s dylib_bitfield_body_%d_%d = {.%s=%s};\n", r.bodyProbeName(i), i, f.Position, field.Name, bitfieldValue(field.Type.Type, f.Width))
@@ -55,36 +70,40 @@ func (h *Header) probeBitfields(ctx context.Context, compiler, header string, fl
 		}
 	}
 	if source.Len() == 0 {
-		return nil
+		return "", nil
 	}
 	if source.Len() > maxHeaderSize {
-		return fmt.Errorf("clang: bitfield probes exceed source limit")
+		return "", fmt.Errorf("clang: bitfield probes exceed source limit")
 	}
+	return source.String(), nil
+}
+
+func compileBitfieldProbe(ctx context.Context, compiler, header string, flags []string, source, targetOS string) (bitfieldSymbols, error) {
 	dir, err := os.MkdirTemp("", "dylib-bitfields-")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer os.RemoveAll(dir)
 	path := filepath.Join(dir, "fields.o")
 	args := append(append([]string(nil), flags...), "-x", "c", "-std=c17", "-include", header, "-fno-lto", "-c", "-o", path, "-")
-	if _, err := runCompiler(ctx, compiler, args, source.String(), maxDiagnostics); err != nil {
-		return err
+	if _, err := runCompiler(ctx, compiler, args, source, maxDiagnostics); err != nil {
+		return nil, err
 	}
 	stat, err := os.Stat(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if stat.Size() > maxBitfieldProbe {
-		return fmt.Errorf("clang: bitfield object exceeds storage limit")
+		return nil, fmt.Errorf("clang: bitfield object exceeds storage limit")
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	symbols, err := readBitfieldSymbols(data, h.Target.OS)
-	if err != nil {
-		return err
-	}
+	return readBitfieldSymbols(data, targetOS)
+}
+
+func (h *Header) applyBitfieldSymbols(symbols bitfieldSymbols) error {
 	for i := range h.Records {
 		r := &h.Records[i]
 		for j := range r.Bitfields {
@@ -171,7 +190,7 @@ func (h *Header) probeBitfields(ctx context.Context, compiler, header string, fl
 			return err
 		}
 	}
-	return ctx.Err()
+	return nil
 }
 
 func (h *Header) probePaddingMask(r Record, p BitfieldPadding) bool {
